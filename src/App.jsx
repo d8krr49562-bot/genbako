@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { jsPDF } from "jspdf";
-import { Plus, ChevronLeft, ChevronRight, ChevronDown, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings } from "lucide-react";
+import { Plus, ChevronLeft, ChevronRight, ChevronDown, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
+import { supabase, ADMIN_USER_ID } from "./supabaseClient";
+import AdminPanel from "./AdminPanel";
 
 const yen = (n) => `¥${Number(n || 0).toLocaleString()}`;
 const pad = (n) => String(n).padStart(2, "0");
@@ -9,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.6"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.9"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -380,7 +382,7 @@ const emptyJob = (taxEnabled = false, taxRate = 10) => ({
   taxEnabled, taxRate,
 });
 
-export default function InvoiceApp() {
+function InvoiceApp({ onLogout }) {
   const [year, setYear] = useState(todayObj.getFullYear());
   const [month, setMonth] = useState(todayObj.getMonth() + 1);
   const [view, setView] = useState("calendar"); // calendar | dayJobs | jobEdit | invoice
@@ -689,6 +691,7 @@ export default function InvoiceApp() {
         alwaysTaxRate={alwaysTaxRate}
         setAlwaysTaxRate={setAlwaysTaxRate}
         onBack={() => setView("calendar")}
+        onLogout={onLogout}
       />
     );
   }
@@ -857,6 +860,7 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
   const [showPickJobForSite, setShowPickJobForSite] = useState(false); // 現場を変更する仕事を選ぶ画面
   const [showPickJobForExpense, setShowPickJobForExpense] = useState(false); // 諸経費を編集する仕事を選ぶ画面
   const [expenseQuickIdx, setExpenseQuickIdx] = useState(null); // 諸経費をクイック編集中の仕事のインデックス
+  const [showQuickAdd, setShowQuickAdd] = useState(false); // 「ワンタップで追加」の中身を開いてるかどうか
   const [showCreateCombo, setShowCreateCombo] = useState(false);
   const [newComboCompany, setNewComboCompany] = useState("");
   const [newComboSite, setNewComboSite] = useState("");
@@ -887,68 +891,82 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
         </div>
 
         <div style={{ marginBottom: 18 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", gap: 4 }}>
-              <Zap size={13} color="#F5A623" /> ワンタップで追加
-            </div>
-            {comboPresets.length > 0 && (
-              <button
-                onClick={() => setEditingCombos((v) => !v)}
-                style={{
-                  background: editingCombos ? "#F5A623" : "#242832",
-                  border: "1px solid #F5A623",
-                  borderRadius: 8,
-                  color: editingCombos ? "#1C1F26" : "#F5A623",
-                  fontSize: 12, fontWeight: 800, cursor: "pointer", padding: "6px 12px",
-                  display: "flex", alignItems: "center", gap: 4,
-                }}
-              >
-                <Pencil size={12} />
-                {editingCombos ? "完了" : "編集"}
-              </button>
-            )}
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {comboPresets.map((p) => (
-              <div key={p.id} style={{ position: "relative" }}>
-                <button
-                  onClick={() => (editingCombos ? null : onAddQuick(p))}
-                  style={{
-                    padding: "10px 14px", borderRadius: 12, border: "1px solid #F5A623",
-                    background: "rgba(245,166,35,0.1)", color: "#F5A623", fontSize: 12, fontWeight: 700,
-                    cursor: editingCombos ? "default" : "pointer", textAlign: "left", display: "flex", flexDirection: "column", gap: 2,
-                  }}
-                >
-                  <span>{p.company || "会社未設定"}{p.site ? `　${p.site}` : ""}</span>
-                  <span style={{ color: "#C7CBD4", fontWeight: 500, fontSize: 11 }}>{yen(jobTotal(p))}</span>
-                </button>
-                {editingCombos && (
+          <button
+            onClick={() => setShowQuickAdd((v) => !v)}
+            style={{
+              width: "100%", background: showQuickAdd ? "rgba(245,166,35,0.1)" : "#242832",
+              border: "1px solid #F5A623", borderRadius: 10,
+              color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", padding: "9px",
+              display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+            }}
+          >
+            <Zap size={13} /> ワンタップで追加{showQuickAdd ? "（閉じる）" : ""}
+          </button>
+
+          {showQuickAdd && (
+            <div style={{ marginTop: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", marginBottom: 8 }}>
+                {comboPresets.length > 0 && (
                   <button
-                    onClick={() => setConfirmRemoveCombo(p.id)}
+                    onClick={() => setEditingCombos((v) => !v)}
                     style={{
-                      position: "absolute", top: -8, right: -8, width: 22, height: 22, borderRadius: 11,
-                      background: "#E85D5D", border: "2px solid #1C1F26", color: "#fff", fontSize: 13, fontWeight: 800,
-                      cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
+                      background: editingCombos ? "#F5A623" : "#242832",
+                      border: "1px solid #F5A623",
+                      borderRadius: 8,
+                      color: editingCombos ? "#1C1F26" : "#F5A623",
+                      fontSize: 12, fontWeight: 800, cursor: "pointer", padding: "6px 12px",
+                      display: "flex", alignItems: "center", gap: 4,
                     }}
                   >
-                    ×
+                    <Pencil size={12} />
+                    {editingCombos ? "完了" : "編集"}
                   </button>
                 )}
               </div>
-            ))}
-            {!editingCombos && (
-              <button
-                onClick={() => setShowCreateCombo(true)}
-                style={{
-                  padding: "10px 14px", borderRadius: 12, border: "1px dashed #F5A623",
-                  background: "#242832", color: "#F5A623", fontSize: 12, fontWeight: 700,
-                  cursor: "pointer", display: "flex", alignItems: "center", gap: 4,
-                }}
-              >
-                <Plus size={14} /> 新規登録
-              </button>
-            )}
-          </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {comboPresets.map((p) => (
+                  <div key={p.id} style={{ position: "relative" }}>
+                    <button
+                      onClick={() => (editingCombos ? null : onAddQuick(p))}
+                      style={{
+                        padding: "10px 14px", borderRadius: 12, border: "1px solid #F5A623",
+                        background: "rgba(245,166,35,0.1)", color: "#F5A623", fontSize: 12, fontWeight: 700,
+                        cursor: editingCombos ? "default" : "pointer", textAlign: "left", display: "flex", flexDirection: "column", gap: 2,
+                      }}
+                    >
+                      <span>{p.company || "会社未設定"}{p.site ? `　${p.site}` : ""}</span>
+                      <span style={{ color: "#C7CBD4", fontWeight: 500, fontSize: 11 }}>{yen(jobTotal(p))}</span>
+                    </button>
+                    {editingCombos && (
+                      <button
+                        onClick={() => setConfirmRemoveCombo(p.id)}
+                        style={{
+                          position: "absolute", top: -8, right: -8, width: 22, height: 22, borderRadius: 11,
+                          background: "#E85D5D", border: "2px solid #1C1F26", color: "#fff", fontSize: 13, fontWeight: 800,
+                          cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {!editingCombos && (
+                  <button
+                    onClick={() => setShowCreateCombo(true)}
+                    style={{
+                      padding: "10px 14px", borderRadius: 12, border: "1px dashed #F5A623",
+                      background: "#242832", color: "#F5A623", fontSize: 12, fontWeight: 700,
+                      cursor: "pointer", display: "flex", alignItems: "center", gap: 4,
+                    }}
+                  >
+                    <Plus size={14} /> 新規登録
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {jobs.length > 0 && (
             <button
               onClick={() => (jobs.length === 1 ? setSiteQuickIdx(0) : setShowPickJobForSite(true))}
@@ -2877,8 +2895,9 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
 // ------------------- PDFプレビュー画面(白い紙面イメージ・手入力で編集可) -------------------
 // ------------------- 発行者名・振込先の設定画面 -------------------
 // ------------------- 設定画面 -------------------
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, onLogout }) {
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
+  const [confirmLogout, setConfirmLogout] = useState(false);
   return (
     <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
@@ -2917,7 +2936,29 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             <Chip active={pdfLayout === "landscape"} onClick={() => setPdfLayout("landscape")}>横表示</Chip>
           </ChipRow>
         </Section>
+
+        {onLogout && (
+          <Section label="アカウント">
+            <button
+              onClick={() => setConfirmLogout(true)}
+              style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#FF6B6B", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+            >
+              <LogOut size={16} />
+              ログアウトする
+            </button>
+          </Section>
+        )}
       </div>
+
+      {confirmLogout && (
+        <Modal onClose={() => setConfirmLogout(false)}>
+          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 14 }}>ログアウトしますか？</div>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button onClick={() => setConfirmLogout(false)} style={{ flex: 1, background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 0", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={onLogout} style={{ flex: 1, background: "#FF6B6B", border: "none", borderRadius: 10, padding: "12px 0", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログアウト</button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -3524,3 +3565,160 @@ function Modal({ children, onClose }) {
 const inputStyle = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 8, padding: "9px 10px", color: "#fff", fontSize: 16, outline: "none" };
 const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "#8A8F9C", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
 const modalBtnStyle = { marginTop: 12, width: "100%", background: "#F5A623", border: "none", borderRadius: 10, padding: "11px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" };
+
+function FullScreenCenter({ children }) {
+  return (
+    <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px 16px", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+      <div style={{ width: "100%", maxWidth: 360 }}>{children}</div>
+    </div>
+  );
+}
+
+function LoginScreen() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    if (!email || !password) return;
+    setLoading(true);
+    setError("");
+    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+    setLoading(false);
+    if (error) {
+      setError("メールアドレスかパスワードが間違っています。");
+    }
+  };
+
+  return (
+    <FullScreenCenter>
+      <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 24px", textAlign: "center" }}>現場帳</h1>
+      <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <input
+          type="email" autoComplete="username" placeholder="メールアドレス" value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+        />
+        <input
+          type="password" autoComplete="current-password" placeholder="パスワード" value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+        />
+        {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+        <button
+          type="submit" disabled={loading}
+          style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
+        >
+          {loading ? "ログイン中…" : "ログイン"}
+        </button>
+      </form>
+      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 18, textAlign: "center", lineHeight: 1.6 }}>
+        ログイン情報が分からない場合は、発行元にお問い合わせください。
+      </div>
+    </FullScreenCenter>
+  );
+}
+
+function SuspendedScreen({ onLogout }) {
+  return (
+    <FullScreenCenter>
+      <div style={{ textAlign: "center" }}>
+        <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>ご利用が停止されています</div>
+        <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 24 }}>
+          現在このアカウントはご利用いただけません。心当たりがない場合や、ご利用を再開したい場合は発行元にお問い合わせください。
+        </div>
+        <button
+          onClick={onLogout}
+          style={{ background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 24px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+        >
+          ログアウト
+        </button>
+      </div>
+    </FullScreenCenter>
+  );
+}
+
+export default function AuthGate() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [session, setSession] = useState(null);
+  const [accessState, setAccessState] = useState("checking"); // checking | active | inactive | error
+
+  useEffect(() => {
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      setSession(data.session || null);
+      setAuthLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      setSession(newSession || null);
+    });
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!session || session.user.id === ADMIN_USER_ID) {
+      setAccessState("checking");
+      return;
+    }
+    setAccessState("checking");
+    supabase
+      .from("companies")
+      .select("is_active")
+      .eq("user_id", session.user.id)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data) {
+          setAccessState("inactive");
+        } else {
+          setAccessState(data.is_active ? "active" : "inactive");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session]);
+
+  const handleLogout = () => {
+    supabase.auth.signOut();
+  };
+
+  if (authLoading) {
+    return (
+      <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <Loader2 size={28} color="#F5A623" style={{ animation: "spin 1s linear infinite" }} />
+        <style>{`@keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }`}</style>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <LoginScreen />;
+  }
+
+  if (session.user.id === ADMIN_USER_ID) {
+    return <AdminPanel onLogout={handleLogout} />;
+  }
+
+  if (accessState === "checking") {
+    return (
+      <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <Loader2 size={28} color="#F5A623" style={{ animation: "spin 1s linear infinite" }} />
+        <style>{`@keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }`}</style>
+      </div>
+    );
+  }
+
+  if (accessState !== "active") {
+    return <SuspendedScreen onLogout={handleLogout} />;
+  }
+
+  return <InvoiceApp onLogout={handleLogout} />;
+}
