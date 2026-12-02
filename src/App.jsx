@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { jsPDF } from "jspdf";
 import { Plus, ChevronLeft, ChevronRight, ChevronDown, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
-import { supabase, ADMIN_USER_ID } from "./supabaseClient";
+import { supabase, ADMIN_USER_ID, ADMIN_EMAIL } from "./supabaseClient";
 import AdminPanel from "./AdminPanel";
 
 const yen = (n) => `¥${Number(n || 0).toLocaleString()}`;
@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.9"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.12"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -382,7 +382,7 @@ const emptyJob = (taxEnabled = false, taxRate = 10) => ({
   taxEnabled, taxRate,
 });
 
-function InvoiceApp({ onLogout }) {
+function InvoiceApp({ onLogout, onBackToAdmin }) {
   const [year, setYear] = useState(todayObj.getFullYear());
   const [month, setMonth] = useState(todayObj.getMonth() + 1);
   const [view, setView] = useState("calendar"); // calendar | dayJobs | jobEdit | invoice
@@ -692,6 +692,7 @@ function InvoiceApp({ onLogout }) {
         setAlwaysTaxRate={setAlwaysTaxRate}
         onBack={() => setView("calendar")}
         onLogout={onLogout}
+        onBackToAdmin={onBackToAdmin}
       />
     );
   }
@@ -2895,7 +2896,7 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
 // ------------------- PDFプレビュー画面(白い紙面イメージ・手入力で編集可) -------------------
 // ------------------- 発行者名・振込先の設定画面 -------------------
 // ------------------- 設定画面 -------------------
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, onLogout }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, onLogout, onBackToAdmin }) {
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
   const [confirmLogout, setConfirmLogout] = useState(false);
   return (
@@ -2939,6 +2940,15 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
 
         {onLogout && (
           <Section label="アカウント">
+            {onBackToAdmin && (
+              <button
+                onClick={onBackToAdmin}
+                style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#F5A623", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 10 }}
+              >
+                <ChevronLeft size={16} />
+                管理画面に戻る
+              </button>
+            )}
             <button
               onClick={() => setConfirmLogout(true)}
               style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#FF6B6B", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
@@ -3575,48 +3585,204 @@ function FullScreenCenter({ children }) {
 }
 
 function LoginScreen() {
+  const [mode, setMode] = useState("login"); // login | signup
+  const [companyName, setCompanyName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [signedUp, setSignedUp] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
+  const [otpEmail, setOtpEmail] = useState("");
+
+  const isAdminEmail = (v) => v.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!email || !password) return;
+    if (!email) return;
+    const normalized = email.trim().toLowerCase();
+
+    if (isAdminEmail(normalized)) {
+      // 管理者はパスワードを使わず、メールに届く確認コードでログインする
+      setLoading(true);
+      setError("");
+      const { error } = await supabase.auth.signInWithOtp({ email: normalized, options: { shouldCreateUser: false } });
+      setLoading(false);
+      if (error) {
+        setError("コードの送信に失敗しました：" + error.message);
+        return;
+      }
+      setOtpEmail(normalized);
+      setOtpSent(true);
+      return;
+    }
+
+    if (!password) return;
     setLoading(true);
     setError("");
-    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+    const { error } = await supabase.auth.signInWithPassword({ email: normalized, password });
     setLoading(false);
     if (error) {
       setError("メールアドレスかパスワードが間違っています。");
     }
   };
 
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+    if (!otpCode) return;
+    setLoading(true);
+    setError("");
+    const { error } = await supabase.auth.verifyOtp({ email: otpEmail, token: otpCode.trim(), type: "email" });
+    setLoading(false);
+    if (error) {
+      setError("コードが正しくないか、期限切れです。");
+    }
+  };
+
+  const resendOtp = async () => {
+    setLoading(true);
+    setError("");
+    const { error } = await supabase.auth.signInWithOtp({ email: otpEmail, options: { shouldCreateUser: false } });
+    setLoading(false);
+    if (error) setError("コードの再送に失敗しました。");
+  };
+
+  const handleSignup = async (e) => {
+    e.preventDefault();
+    if (!companyName || !email || !password) return;
+    setLoading(true);
+    setError("");
+
+    const { data, error: signUpError } = await supabase.auth.signUp({ email: email.trim(), password });
+    if (signUpError || !data.user) {
+      setLoading(false);
+      setError(signUpError ? signUpError.message : "登録に失敗しました。");
+      return;
+    }
+
+    const { error: insertError } = await supabase.from("companies").insert({
+      user_id: data.user.id,
+      company_name: companyName,
+      email: email.trim(),
+      is_active: false,
+    });
+
+    setLoading(false);
+    if (insertError) {
+      setError("アカウントは作成できましたが、登録情報の保存に失敗しました：" + insertError.message);
+      return;
+    }
+    setSignedUp(true);
+  };
+
+  if (signedUp) {
+    return (
+      <FullScreenCenter>
+        <div style={{ textAlign: "center" }}>
+          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>登録を受け付けました</div>
+          <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7 }}>
+            発行元での確認が済み次第、ご利用いただけるようになります。今しばらくお待ちください。
+          </div>
+        </div>
+      </FullScreenCenter>
+    );
+  }
+
+  if (otpSent) {
+    return (
+      <FullScreenCenter>
+        <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 10px", textAlign: "center" }}>現場帳</h1>
+        <div style={{ color: "#8A8F9C", fontSize: 13, textAlign: "center", marginBottom: 20, lineHeight: 1.7 }}>
+          {otpEmail} 宛に確認コードを送信しました。<br />届いた6桁のコードを入力してください。
+        </div>
+        <form onSubmit={handleVerifyOtp} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <input
+            type="text" inputMode="numeric" autoComplete="one-time-code" placeholder="確認コード（6桁）" value={otpCode}
+            onChange={(e) => setOtpCode(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px", textAlign: "center", letterSpacing: 4, fontSize: 18 }}
+          />
+          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          <button
+            type="submit" disabled={loading}
+            style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
+          >
+            {loading ? "確認中…" : "ログイン"}
+          </button>
+        </form>
+        <div style={{ display: "flex", justifyContent: "space-between", marginTop: 18 }}>
+          <button
+            onClick={resendOtp} disabled={loading}
+            style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}
+          >
+            コードを再送する
+          </button>
+          <button
+            onClick={() => { setOtpSent(false); setOtpCode(""); setError(""); }}
+            style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}
+          >
+            戻る
+          </button>
+        </div>
+      </FullScreenCenter>
+    );
+  }
+
   return (
     <FullScreenCenter>
       <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 24px", textAlign: "center" }}>現場帳</h1>
-      <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <input
-          type="email" autoComplete="username" placeholder="メールアドレス" value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
-        />
-        <input
-          type="password" autoComplete="current-password" placeholder="パスワード" value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
-        />
-        {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
-        <button
-          type="submit" disabled={loading}
-          style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
-        >
-          {loading ? "ログイン中…" : "ログイン"}
-        </button>
-      </form>
-      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 18, textAlign: "center", lineHeight: 1.6 }}>
-        ログイン情報が分からない場合は、発行元にお問い合わせください。
-      </div>
+      {mode === "login" ? (
+        <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <input
+            type="email" autoComplete="username" placeholder="メールアドレス" value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          <input
+            type="password" autoComplete="current-password" placeholder="パスワード" value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          <button
+            type="submit" disabled={loading}
+            style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
+          >
+            {loading ? "ログイン中…" : "ログイン"}
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={handleSignup} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <input
+            type="text" placeholder="会社名" value={companyName}
+            onChange={(e) => setCompanyName(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          <input
+            type="email" autoComplete="username" placeholder="メールアドレス" value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          <input
+            type="password" autoComplete="new-password" placeholder="パスワード" value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          <button
+            type="submit" disabled={loading}
+            style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
+          >
+            {loading ? "登録中…" : "新規登録する"}
+          </button>
+        </form>
+      )}
+      <button
+        onClick={() => { setMode((m) => (m === "login" ? "signup" : "login")); setError(""); }}
+        style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 18, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
+      >
+        {mode === "login" ? "はじめての方はこちら（新規登録）" : "ログインはこちら"}
+      </button>
     </FullScreenCenter>
   );
 }
@@ -3625,9 +3791,9 @@ function SuspendedScreen({ onLogout }) {
   return (
     <FullScreenCenter>
       <div style={{ textAlign: "center" }}>
-        <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>ご利用が停止されています</div>
+        <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>ご利用いただけません</div>
         <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 24 }}>
-          現在このアカウントはご利用いただけません。心当たりがない場合や、ご利用を再開したい場合は発行元にお問い合わせください。
+          現在このアカウントはご利用いただけません。登録直後の方は発行元の確認をお待ちください。それ以外で心当たりがない場合は、発行元にお問い合わせください。
         </div>
         <button
           onClick={onLogout}
@@ -3644,6 +3810,7 @@ export default function AuthGate() {
   const [authLoading, setAuthLoading] = useState(true);
   const [session, setSession] = useState(null);
   const [accessState, setAccessState] = useState("checking"); // checking | active | inactive | error
+  const [adminView, setAdminView] = useState("admin"); // admin | calendar （管理者アカウントだけが使う、画面切り替え用）
 
   useEffect(() => {
     let mounted = true;
@@ -3704,7 +3871,10 @@ export default function AuthGate() {
   }
 
   if (session.user.id === ADMIN_USER_ID) {
-    return <AdminPanel onLogout={handleLogout} />;
+    if (adminView === "calendar") {
+      return <InvoiceApp onLogout={handleLogout} onBackToAdmin={() => setAdminView("admin")} />;
+    }
+    return <AdminPanel onLogout={handleLogout} onOpenCalendar={() => setAdminView("calendar")} />;
   }
 
   if (accessState === "checking") {

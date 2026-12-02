@@ -14,3 +14,7 @@ export const supabaseAux = createClient(supabaseUrl, supabaseAnonKey, {
 
 // トム専用の管理者アカウントのユーザーID。このIDでログインすると管理画面が開く。
 export const ADMIN_USER_ID = "0c858758-13b8-4fa8-a186-b54a5dcd18f3";
+
+// 管理者のメールアドレス。ログイン画面でこのメアドが入力された場合だけ、
+// パスワードではなくメールに届く確認コード(OTP)でのログインに切り替える。
+export const ADMIN_EMAIL = "tomtom20051106@icloud.com";
