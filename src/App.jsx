@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.25"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.26"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -3037,7 +3037,6 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
 const newRelId = () => String(Date.now() + Math.random());
 const relCardStyle = { background: "#242832", border: "1px solid #333846", borderRadius: 14, padding: 13, marginBottom: 10 };
 const relSmallBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" };
-const relTextareaStyle = { ...inputStyle, width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" };
 
 function RelNumPresets({ values, onRemove, input, setInput, onAdd, placeholder }) {
   return (
@@ -4022,6 +4021,7 @@ function Modal({ children, onClose }) {
 }
 
 const inputStyle = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 8, padding: "9px 10px", color: "#fff", fontSize: 16, outline: "none" };
+const relTextareaStyle = { ...inputStyle, width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" };
 const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "#8A8F9C", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
 
 // プリセットは「新しい順に直近5件」だけ表示し、残りは「他N件を表示」で開閉できるようにする
