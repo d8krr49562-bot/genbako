@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { jsPDF } from "jspdf";
-import { Plus, ChevronLeft, ChevronRight, ChevronDown, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
+import { Plus, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
 import { supabase, ADMIN_USER_ID } from "./supabaseClient";
 import AdminPanel from "./AdminPanel";
 
@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.20"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.25"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -395,7 +395,8 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
   const [entries, setEntries] = useState({}); // { "2026-08-07": [job, job, ...] }
   const [companies, setCompanies] = useState(["A社", "B社"]);
   const [sitePresets, setSitePresets] = useState([]); // 現場名プリセット
-  const [contactPresets, setContactPresets] = useState([]); // 担当者(名前+電話番号)のセットプリセット
+  const [contactPresets, setContactPresets] = useState([]); // 担当者(名前+電話番号)のセットプリセット(旧・未使用)
+  const [relations, setRelations] = useState({ companies: [], persons: [] }); // 関係先ノート(会社枠・個人枠)
   const [namePresets, setNamePresets] = useState([]); // 名前プリセット
   const [ninkuPresets, setNinkuPresets] = useState([25000, 20000, 18000]);
   const [overtimeRatePresets, setOvertimeRatePresets] = useState([2500]); // 時給換算プリセット
@@ -421,6 +422,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         setCompanies(data.companies || ["A社", "B社"]);
         setSitePresets(data.sitePresets || []);
         setContactPresets(data.contactPresets || []);
+        setRelations(data.relations || { companies: [], persons: [] });
         setNamePresets(data.namePresets || []);
         setNinkuPresets(data.ninkuPresets || [25000, 20000, 18000]);
         setOvertimeRatePresets(data.overtimeRatePresets || [2500]);
@@ -444,14 +446,14 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     if (loading) return;
     setSaveStatus("saving");
     try {
-      const payload = JSON.stringify({ entries, companies, sitePresets, contactPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
+      const payload = JSON.stringify({ entries, companies, sitePresets, contactPresets, relations, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
       localStorage.setItem(STORAGE_KEY, payload);
       setSaveStatus("saved");
     } catch (e) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, contactPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
+  }, [entries, companies, sitePresets, contactPresets, relations, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
 
   const daysInMonth = new Date(year, month, 0).getDate();
   const firstWeekday = new Date(year, month - 1, 1).getDay();
@@ -599,6 +601,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         sitePresets={sitePresets}
         setSitePresets={setSitePresets}
         contactPresets={contactPresets}
+        relations={relations}
         setContactPresets={setContactPresets}
         namePresets={namePresets}
         setNamePresets={setNamePresets}
@@ -693,6 +696,16 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     );
   }
 
+  if (view === "relations") {
+    return (
+      <RelationsView
+        relations={relations}
+        setRelations={setRelations}
+        onBack={() => setView("settings")}
+      />
+    );
+  }
+
   if (view === "settings") {
     return (
       <SettingsView
@@ -703,6 +716,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         alwaysTaxRate={alwaysTaxRate}
         setAlwaysTaxRate={setAlwaysTaxRate}
         onBack={() => setView("calendar")}
+        onOpenRelations={() => setView("relations")}
         onLogout={onLogout}
         onBackToAdmin={onBackToAdmin}
       />
@@ -719,8 +733,16 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "20px 16px 40px" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 4 }}>
           <h1 style={{ color: "#F5A623", fontSize: 22, fontWeight: 800, margin: 0, letterSpacing: 0.5 }}>現場帳</h1>
-          <SaveIndicator status={saveStatus} error={saveError} />
+          <button
+            onClick={() => setView("relations")}
+            style={{ background: "#242832", border: "1px solid #F5A623", borderRadius: 10, padding: "6px 10px", color: "#F5A623", fontSize: 12, fontWeight: 800, cursor: "pointer" }}
+          >
+            関係先ノート
+          </button>
         </div>
+        {saveStatus === "error" && (
+          <div title={saveError || ""} style={{ color: "#E85D5D", fontSize: 11, fontWeight: 600, marginBottom: 8 }}>保存に失敗しました</div>
+        )}
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "#242832", borderRadius: 14, padding: "10px 14px", marginTop: 16, border: "1px solid #333846" }}>
           <button onClick={() => changeMonth(-1)} style={iconBtnStyle}><ChevronLeft size={20} color="#F5A623" /></button>
@@ -1241,31 +1263,34 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
           <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>ワンタップ登録を新規作成</div>
 
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 6 }}>会社</div>
-          <ChipRow>
-            {companies.map((c) => (
+          <RecentPresetChips
+            items={companies}
+            renderItem={(c) => (
               <Chip key={c} active={newComboCompany === c} onClick={() => setNewComboCompany(c)}>{c}</Chip>
-            ))}
-          </ChipRow>
+            )}
+          />
           <div style={{ marginTop: 8 }}>
             <input value={newComboCompany} onChange={(e) => setNewComboCompany(e.target.value)} placeholder="会社名を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
 
           <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 14, marginBottom: 6 }}>現場名（任意）</div>
-          <ChipRow>
-            {sitePresets.map((s) => (
+          <RecentPresetChips
+            items={sitePresets}
+            renderItem={(s) => (
               <Chip key={s} active={newComboSite === s} onClick={() => setNewComboSite(s)}>{s}</Chip>
-            ))}
-          </ChipRow>
+            )}
+          />
           <div style={{ marginTop: 8 }}>
             <input value={newComboSite} onChange={(e) => setNewComboSite(e.target.value)} placeholder="現場名を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
 
           <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 14, marginBottom: 6 }}>人工</div>
-          <ChipRow>
-            {ninkuPresets.map((v) => (
+          <RecentPresetChips
+            items={ninkuPresets}
+            renderItem={(v) => (
               <Chip key={v} active={Number(newComboNinku) === v} onClick={() => setNewComboNinku(v)}>{yen(v)}</Chip>
-            ))}
-          </ChipRow>
+            )}
+          />
           <div style={{ marginTop: 8 }}>
             <input type="text" inputMode="numeric" value={newComboNinku === 0 ? "" : String(newComboNinku)} onChange={(e) => setNewComboNinku(e.target.value.replace(/[^0-9]/g, ""))} placeholder="金額を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
@@ -1356,11 +1381,12 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
     <Modal onClose={onClose}>
       <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場を選ぶ</div>
       {sitePresets.length > 0 ? (
-        <ChipRow>
-          {sitePresets.map((s) => (
+        <RecentPresetChips
+          items={sitePresets}
+          renderItem={(s) => (
             <Chip key={s} onClick={() => onPick(s)}>{s}</Chip>
-          ))}
-        </ChipRow>
+          )}
+        />
       ) : (
         <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 8 }}>まだ現場名のプリセットがありません。下に直接入力できます。</div>
       )}
@@ -1386,13 +1412,19 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, onSave, onBack, relations, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
   const [contactName, setContactName] = useState(job.contactName || "");
   const [contactPhone, setContactPhone] = useState(job.contactPhone || "");
   const [editingContacts, setEditingContacts] = useState(false);
+  // 担当者の候補：入力中の会社の担当者（会社枠）＋ 個人枠の人
+  const relatedCompany = ((relations && relations.companies) || []).find((c) => c.name === company.trim());
+  const contactOptions = [
+    ...((relatedCompany && relatedCompany.people) || []).map((p) => ({ key: "c" + p.id, name: p.name || "", phone: p.phone || "" })),
+    ...((relations && relations.persons) || []).map((p) => ({ key: "p" + p.id, name: p.name || "", phone: p.phone || "" })),
+  ].filter((c) => c.name || c.phone);
   const registerContactPreset = () => {
     const name = contactName.trim();
     const phone = contactPhone.trim();
@@ -1687,7 +1719,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           </div>
         </div>
 
-        <Section label="名前（任意）">
+        <Section collapsible label="名前（任意）">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             {namePresets.length > 0 && <EditToggleButton editing={editingNames} onClick={() => setEditingNames((v) => !v)} />}
           </div>
@@ -1706,7 +1738,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <ManualInput placeholder="例: 山田" value={personName} onChange={setPersonName} />
         </Section>
 
-        <Section label="税金">
+        <Section collapsible label="税金">
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>ONにすると、人工・残業代・諸経費すべてに一括で税率がかかります</div>
           <Chip active={taxEnabled} onClick={() => setTaxEnabled((v) => !v)}>税金を適用する{taxEnabled ? "✓" : ""}</Chip>
           {taxEnabled && (
@@ -1717,7 +1749,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           )}
         </Section>
 
-        <Section label="会社">
+        <Section collapsible label="会社">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingCompanies} onClick={() => setEditingCompanies((v) => !v)} />
           </div>
@@ -1734,7 +1766,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <ManualInput placeholder="会社名を直接入力" value={company} onChange={setCompany} />
         </Section>
 
-        <Section label="現場名（任意）">
+        <Section collapsible label="現場名（任意）">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             {sitePresets.length > 0 && <EditToggleButton editing={editingSites} onClick={() => setEditingSites((v) => !v)} />}
           </div>
@@ -1754,26 +1786,21 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           </div>
         </Section>
 
-        <Section label="担当者（任意）">
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
-            {(contactPresets || []).length > 0 && <EditToggleButton editing={editingContacts} onClick={() => setEditingContacts((v) => !v)} />}
+        <Section collapsible label="担当者（任意）">
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>
+            関係先ノートに登録した人から選べます（会社枠の担当者は、この仕事の会社名が一致した時だけ出ます）
           </div>
-          {(contactPresets || []).length > 0 && (
+          {contactOptions.length > 0 && (
             <RecentPresetChips
-              items={contactPresets}
+              items={contactOptions}
               renderItem={(c) => (
-                <ChipWithDelete
-                  key={c.name + "|" + c.phone}
-                  editing={editingContacts}
-                  onDelete={() => requestDelete("contact", c, `${c.name}${c.phone ? `（${c.phone}）` : ""}`)}
+                <Chip
+                  key={c.key}
+                  active={contactName === c.name && contactPhone === c.phone}
+                  onClick={() => { setContactName(c.name); setContactPhone(c.phone); }}
                 >
-                  <Chip
-                    active={contactName === c.name && contactPhone === c.phone}
-                    onClick={() => { if (!editingContacts) { setContactName(c.name); setContactPhone(c.phone); } }}
-                  >
-                    {c.name}{c.phone ? `　${c.phone}` : ""}
-                  </Chip>
-                </ChipWithDelete>
+                  {c.name}{c.phone ? `　${c.phone}` : ""}
+                </Chip>
               )}
             />
           )}
@@ -1781,15 +1808,10 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <div style={{ marginTop: 8 }}>
             <ManualInput placeholder="担当者の電話番号（例: 090-1234-5678）" value={contactPhone} onChange={setContactPhone} />
           </div>
-          {(contactName.trim() || contactPhone.trim()) && !(contactPresets || []).some((c) => c.name === contactName.trim() && c.phone === contactPhone.trim()) && (
-            <div style={{ marginTop: 8 }}>
-              <PresetPrompt label={`「${contactName.trim() || "（名前なし）"}${contactPhone.trim() ? `　${contactPhone.trim()}` : ""}」を担当者プリセットに追加する？`} onYes={registerContactPreset} />
-            </div>
-          )}
         </Section>
 
 
-        <Section label="人工（1日あたり）">
+        <Section collapsible label="人工（1日あたり）">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingNinku} onClick={() => setEditingNinku((v) => !v)} />
           </div>
@@ -1807,7 +1829,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 税金 {yen(ninkuTaxYen)}</div>}
         </Section>
 
-        <Section label="残業代">
+        <Section collapsible label="残業代">
           <ChipRow>
             <Chip active={overtimeMode === "time"} onClick={() => setOvertimeMode("time")}>時間で計算</Chip>
             <Chip active={overtimeMode === "manual"} onClick={() => setOvertimeMode("manual")}>金額を直接入力</Chip>
@@ -1845,7 +1867,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 4 }}>→ 税金 {yen(overtimeTaxYen)}</div>}
         </Section>
 
-        <Section label="燃料費">
+        <Section collapsible label="燃料費">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <div style={{ color: "#8A8F9C", fontSize: 11 }}>ルートを選ぶ（距離も一緒に入ります）</div>
             {routes.length > 0 && <EditToggleButton editing={editingRoutes} onClick={() => setEditingRoutes((v) => !v)} />}
@@ -1909,7 +1931,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           </button>
         </Section>
 
-        <Section label="高速代">
+        <Section collapsible label="高速代">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <div style={{ color: "#8A8F9C", fontSize: 11 }}>プリセットを選ぶ（金額も一緒に入ります）</div>
             {highwayPresets.length > 0 && <EditToggleButton editing={editingHighwayPresets} onClick={() => setEditingHighwayPresets((v) => !v)} />}
@@ -1971,7 +1993,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           </button>
         </Section>
 
-        <Section label="諸経費">
+        <Section collapsible label="諸経費">
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>タップですぐ追加（人工・残業代を含め、下のリストで自由に編集できます）</div>
           <ChipRow>
             {EXPENSE_LABEL_PRESETS.map((label) => (
@@ -2039,11 +2061,12 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
             )}
 
             <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工</div>
-            <ChipRow>
-              {ninkuPresets.map((v) => (
+            <RecentPresetChips
+              items={ninkuPresets}
+              renderItem={(v) => (
                 <Chip key={v} active={Number(p.ninku) === v} onClick={() => updatePerson(p.id, { ninku: v })}>{yen(v)}</Chip>
-              ))}
-            </ChipRow>
+              )}
+            />
             <ManualInput placeholder="金額を直接入力" value={p.ninku === 0 ? "" : String(p.ninku)} onChange={(v) => updatePerson(p.id, { ninku: v.replace(/[^0-9]/g, "") })} numeric />
 
             <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>残業代</div>
@@ -2188,7 +2211,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <Plus size={15} />同じ現場でもう1人分を追加する
         </button>
 
-        <Section label="メモ（任意）">
+        <Section collapsible label="メモ（任意）">
           <textarea value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="現場の内容など" style={{ ...inputStyle, width: "100%", minHeight: 60, resize: "vertical", boxSizing: "border-box" }} />
         </Section>
 
@@ -2464,9 +2487,12 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 22 }}>
                   <Chip active={overrideSite === ""} onClick={() => setOverrideSite("")}>変更しない</Chip>
-                  {sitePresets.map((s) => (
-                    <Chip key={s} active={overrideSite === s} onClick={() => setOverrideSite(s)}>{s}</Chip>
-                  ))}
+                  <RecentPresetChips
+                    items={sitePresets}
+                    renderItem={(s) => (
+                      <Chip key={s} active={overrideSite === s} onClick={() => setOverrideSite(s)}>{s}</Chip>
+                    )}
+                  />
                 </div>
               </>
             )}
@@ -3007,7 +3033,298 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
 // ------------------- PDFプレビュー画面(白い紙面イメージ・手入力で編集可) -------------------
 // ------------------- 発行者名・振込先の設定画面 -------------------
 // ------------------- 設定画面 -------------------
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, onLogout, onBackToAdmin }) {
+// ------------------- 関係先ノート（会社枠・個人枠） -------------------
+const newRelId = () => String(Date.now() + Math.random());
+const relCardStyle = { background: "#242832", border: "1px solid #333846", borderRadius: 14, padding: 13, marginBottom: 10 };
+const relSmallBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" };
+const relTextareaStyle = { ...inputStyle, width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" };
+
+function RelNumPresets({ values, onRemove, input, setInput, onAdd, placeholder }) {
+  return (
+    <div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {values.map((v) => (
+          <div key={v} style={{ display: "flex", alignItems: "center", gap: 2, background: "#1C1F26", border: "1px solid #333846", borderRadius: 12, padding: "6px 4px 6px 11px", color: "#C7CBD4", fontSize: 12, fontWeight: 700 }}>
+            {yen(v)}
+            <button onClick={() => onRemove(v)} style={relSmallBtn}><X size={13} color="#8A8F9C" /></button>
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <input
+          type="text" inputMode="numeric" value={input}
+          onChange={(e) => setInput(e.target.value.replace(/[^0-9]/g, ""))}
+          placeholder={placeholder}
+          style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box" }}
+        />
+        <button onClick={onAdd} style={{ ...modalBtnStyle, marginTop: 0, width: "auto", padding: "0 14px" }}>追加</button>
+      </div>
+    </div>
+  );
+}
+
+function RelCompanyDetail({ company, onChange, onDelete, onBack }) {
+  const [person, setPerson] = useState({ name: "", role: "", phone: "" });
+  const [ninkuInput, setNinkuInput] = useState("");
+  const [overInput, setOverInput] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const people = company.people || [];
+  const ninkuList = company.ninkuPresets || [];
+  const overList = company.overtimeRatePresets || [];
+
+  const addPerson = () => {
+    if (!person.name.trim() && !person.phone.trim()) return;
+    onChange({ people: [...people, { id: newRelId(), name: person.name.trim(), role: person.role.trim(), phone: person.phone.trim() }] });
+    setPerson({ name: "", role: "", phone: "" });
+  };
+  const addPreset = (key, list, str, setStr) => {
+    const v = Number(str.replace(/[^0-9]/g, ""));
+    if (!v) return;
+    if (!list.includes(v)) onChange({ [key]: [...list, v] });
+    setStr("");
+  };
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+      <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+          <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
+          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>{company.name || "会社"}</div>
+        </div>
+
+        <Section label="会社名">
+          <ManualInput placeholder="会社名" value={company.name || ""} onChange={(v) => onChange({ name: v })} />
+        </Section>
+
+        <Section label="何をしている会社？">
+          <textarea
+            value={company.what || ""}
+            onChange={(e) => onChange({ what: e.target.value })}
+            placeholder="例: 内装工事・解体。都内のマンション現場が多い"
+            rows={2}
+            style={relTextareaStyle}
+          />
+        </Section>
+
+        <Section label="担当者">
+          {people.map((p) => (
+            <div key={p.id} style={relCardStyle}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                <div>
+                  <div style={{ color: "#fff", fontSize: 15, fontWeight: 800 }}>
+                    {p.name || "（名前なし）"}
+                    {p.role ? <span style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 500 }}>　{p.role}</span> : null}
+                  </div>
+                  {p.phone && (
+                    <a href={`tel:${p.phone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
+                      📞 {p.phone}
+                    </a>
+                  )}
+                </div>
+                <button onClick={() => onChange({ people: people.filter((x) => x.id !== p.id) })} style={relSmallBtn}>
+                  <Trash2 size={15} color="#8A8F9C" />
+                </button>
+              </div>
+            </div>
+          ))}
+          <div style={{ ...relCardStyle, borderStyle: "dashed" }}>
+            <ManualInput placeholder="名前" value={person.name} onChange={(v) => setPerson({ ...person, name: v })} />
+            <div style={{ marginTop: 8 }}>
+              <ManualInput placeholder="役職（例: 現場監督）" value={person.role} onChange={(v) => setPerson({ ...person, role: v })} />
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <ManualInput placeholder="電話番号（例: 090-1234-5678）" value={person.phone} onChange={(v) => setPerson({ ...person, phone: v })} />
+            </div>
+            <button onClick={addPerson} style={{ ...modalBtnStyle, marginTop: 10 }}>担当者を追加</button>
+          </div>
+        </Section>
+
+        <Section label="人工プリセット（1日あたり）">
+          <RelNumPresets
+            values={ninkuList}
+            onRemove={(v) => onChange({ ninkuPresets: ninkuList.filter((x) => x !== v) })}
+            input={ninkuInput}
+            setInput={setNinkuInput}
+            onAdd={() => addPreset("ninkuPresets", ninkuList, ninkuInput, setNinkuInput)}
+            placeholder="金額（例: 25000）"
+          />
+        </Section>
+
+        <Section label="残業単価プリセット（時給）">
+          <RelNumPresets
+            values={overList}
+            onRemove={(v) => onChange({ overtimeRatePresets: overList.filter((x) => x !== v) })}
+            input={overInput}
+            setInput={setOverInput}
+            onAdd={() => addPreset("overtimeRatePresets", overList, overInput, setOverInput)}
+            placeholder="時給（例: 2500）"
+          />
+        </Section>
+
+        <Section label="メモ">
+          <textarea
+            value={company.memo || ""}
+            onChange={(e) => onChange({ memo: e.target.value })}
+            placeholder="支払い条件、請求書の出し方など"
+            rows={3}
+            style={relTextareaStyle}
+          />
+        </Section>
+
+        <div style={{ marginTop: 24 }}>
+          {!confirmDelete ? (
+            <button onClick={() => setConfirmDelete(true)} style={{ ...modalBtnStyle, background: "none", border: "1px solid #E85D5D", color: "#E85D5D" }}>
+              この会社を削除
+            </button>
+          ) : (
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => setConfirmDelete(false)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>やめる</button>
+              <button onClick={onDelete} style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>本当に削除</button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RelPersonRow({ person, onChange, onDelete }) {
+  const [editing, setEditing] = useState(false);
+  if (!editing) {
+    return (
+      <div style={{ ...relCardStyle, cursor: "pointer" }} onClick={() => setEditing(true)}>
+        <div style={{ color: "#fff", fontSize: 15, fontWeight: 800 }}>{person.name || "（名前なし）"}</div>
+        {person.phone && (
+          <a href={`tel:${person.phone.replace(/[^0-9+]/g, "")}`} onClick={(e) => e.stopPropagation()} style={{ display: "inline-block", marginTop: 4, color: "#5AC878", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
+            📞 {person.phone}
+          </a>
+        )}
+        {person.memo && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 6, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{person.memo}</div>}
+      </div>
+    );
+  }
+  return (
+    <div style={relCardStyle}>
+      <ManualInput placeholder="名前" value={person.name || ""} onChange={(v) => onChange({ name: v })} />
+      <div style={{ marginTop: 8 }}>
+        <ManualInput placeholder="電話番号（例: 090-1234-5678）" value={person.phone || ""} onChange={(v) => onChange({ phone: v })} />
+      </div>
+      <textarea
+        value={person.memo || ""}
+        onChange={(e) => onChange({ memo: e.target.value })}
+        placeholder="メモ（どんな人か、何の知り合いか など）"
+        rows={2}
+        style={{ ...relTextareaStyle, marginTop: 8 }}
+      />
+      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+        <button onClick={() => setEditing(false)} style={{ ...modalBtnStyle, marginTop: 0 }}>完了</button>
+        <button onClick={onDelete} style={{ ...modalBtnStyle, marginTop: 0, background: "none", border: "1px solid #E85D5D", color: "#E85D5D" }}>削除</button>
+      </div>
+    </div>
+  );
+}
+
+function RelationsView({ relations, setRelations, onBack }) {
+  const [tab, setTab] = useState("company");
+  const [openId, setOpenId] = useState(null);
+  const [showAdd, setShowAdd] = useState(false);
+  const [addName, setAddName] = useState("");
+  const [addSub, setAddSub] = useState("");
+  const companies = relations.companies || [];
+  const persons = relations.persons || [];
+  const setCompanies = (fn) => setRelations((prev) => ({ ...prev, companies: fn(prev.companies || []) }));
+  const setPersons = (fn) => setRelations((prev) => ({ ...prev, persons: fn(prev.persons || []) }));
+  const openCompany = companies.find((c) => c.id === openId);
+
+  const addItem = () => {
+    if (!addName.trim()) return;
+    if (tab === "company") {
+      const c = { id: newRelId(), name: addName.trim(), what: addSub.trim(), memo: "", people: [], ninkuPresets: [], overtimeRatePresets: [] };
+      setCompanies((list) => [...list, c]);
+      setOpenId(c.id);
+    } else {
+      setPersons((list) => [...list, { id: newRelId(), name: addName.trim(), phone: addSub.trim(), memo: "" }]);
+    }
+    setAddName("");
+    setAddSub("");
+    setShowAdd(false);
+  };
+
+  if (openCompany) {
+    return (
+      <RelCompanyDetail
+        company={openCompany}
+        onChange={(patch) => setCompanies((list) => list.map((c) => (c.id === openCompany.id ? { ...c, ...patch } : c)))}
+        onDelete={() => { setCompanies((list) => list.filter((c) => c.id !== openCompany.id)); setOpenId(null); }}
+        onBack={() => setOpenId(null)}
+      />
+    );
+  }
+
+  const isEmpty = tab === "company" ? companies.length === 0 : persons.length === 0;
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+      <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
+          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>関係先ノート</div>
+        </div>
+
+        <ChipRow>
+          <Chip active={tab === "company"} onClick={() => setTab("company")}>会社枠（{companies.length}）</Chip>
+          <Chip active={tab === "person"} onClick={() => setTab("person")}>個人枠（{persons.length}）</Chip>
+        </ChipRow>
+        <div style={{ color: "#8A8F9C", fontSize: 11, margin: "10px 0 14px", lineHeight: 1.6 }}>
+          {tab === "company"
+            ? "会社ごとに、担当者・何をしている会社か・人工などをまとめます。"
+            : "会社に属さない知り合いなどを登録します。会社枠の担当者とは自動では連動しません。"}
+        </div>
+
+        {tab === "company" && companies.map((c) => (
+          <div key={c.id} onClick={() => setOpenId(c.id)} style={{ ...relCardStyle, cursor: "pointer" }}>
+            <div style={{ color: "#fff", fontSize: 16, fontWeight: 800 }}>{c.name || "（名前なし）"}</div>
+            {c.what && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>{c.what}</div>}
+            <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 8 }}>
+              担当 {(c.people || []).length}人{(c.ninkuPresets || []).length > 0 ? `　人工 ${yen(c.ninkuPresets[0])}〜` : ""}
+            </div>
+          </div>
+        ))}
+
+        {tab === "person" && persons.map((p) => (
+          <RelPersonRow
+            key={p.id}
+            person={p}
+            onChange={(patch) => setPersons((list) => list.map((x) => (x.id === p.id ? { ...x, ...patch } : x)))}
+            onDelete={() => setPersons((list) => list.filter((x) => x.id !== p.id))}
+          />
+        ))}
+
+        {isEmpty && <div style={{ color: "#8A8F9C", fontSize: 13, textAlign: "center", padding: "24px 0" }}>まだ登録がありません</div>}
+
+        <button
+          onClick={() => setShowAdd(true)}
+          style={{ width: "100%", marginTop: 6, padding: "14px", borderRadius: 14, border: "1px dashed #F5A623", background: "#242832", color: "#F5A623", fontWeight: 800, fontSize: 14, cursor: "pointer" }}
+        >
+          ＋ {tab === "company" ? "会社を追加" : "個人を追加"}
+        </button>
+      </div>
+
+      {showAdd && (
+        <Modal onClose={() => setShowAdd(false)}>
+          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>{tab === "company" ? "会社を追加" : "個人を追加"}</div>
+          <ManualInput placeholder={tab === "company" ? "会社名" : "名前"} value={addName} onChange={setAddName} />
+          <div style={{ marginTop: 8 }}>
+            <ManualInput placeholder={tab === "company" ? "何をしている会社？（任意）" : "電話番号（任意）"} value={addSub} onChange={setAddSub} />
+          </div>
+          <button onClick={addItem} style={{ ...modalBtnStyle, marginTop: 14 }}>追加する</button>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, onOpenRelations, onLogout, onBackToAdmin }) {
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
   const [confirmLogout, setConfirmLogout] = useState(false);
   return (
@@ -3017,6 +3334,13 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
           <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>設定</div>
         </div>
+
+        <Section label="関係先ノート">
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
+            取引先の会社・担当者の名前や電話番号、人工などをまとめて登録できます。
+          </div>
+          <Chip onClick={onOpenRelations}>関係先ノートを開く</Chip>
+        </Section>
 
         <Section label="全てに税金を反映させる">
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
@@ -3604,11 +3928,25 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
   );
 }
 
-function Section({ label, children }) {
+// collapsible を付けた枠は、右上の矢印ボタンで中身を隠せる（使わない日の枠を小さくするため）
+function Section({ label, children, collapsible = false }) {
+  const [open, setOpen] = useState(true);
+  const show = !collapsible || open;
   return (
     <div style={{ marginTop: 14, background: "#20242E", border: "1px solid #333846", borderRadius: 14, padding: 14 }}>
-      <div style={{ color: "#C7CBD4", fontSize: 13, fontWeight: 800, marginBottom: 10 }}>{label}</div>
-      {children}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: show ? 10 : 0 }}>
+        <div style={{ color: "#C7CBD4", fontSize: 13, fontWeight: 800 }}>{label}</div>
+        {collapsible && (
+          <button
+            onClick={() => setOpen((v) => !v)}
+            aria-label={open ? "この枠を閉じる" : "この枠を開く"}
+            style={{ background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" }}
+          >
+            {open ? <ChevronDown size={18} color="#8A8F9C" /> : <ChevronUp size={18} color="#F5A623" />}
+          </button>
+        )}
+      </div>
+      {show && children}
     </div>
   );
 }
@@ -3687,7 +4025,7 @@ const inputStyle = { background: "#1C1F26", border: "1px solid #333846", borderR
 const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "#8A8F9C", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
 
 // プリセットは「新しい順に直近5件」だけ表示し、残りは「他N件を表示」で開閉できるようにする
-const PRESET_RECENT_LIMIT = 5;
+const PRESET_RECENT_LIMIT = 3;
 function RecentPresetChips({ items, renderItem, trailing }) {
   const [expanded, setExpanded] = useState(false);
   const newestFirst = [...items].reverse();
