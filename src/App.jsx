@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.13"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.14"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -819,6 +819,14 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         >
           <Settings size={14} /> 設定
         </button>
+        {onBackToAdmin && (
+          <button
+            onClick={onBackToAdmin}
+            style={{ marginTop: 8, width: "100%", background: "#1F3A2A", border: "none", borderRadius: 12, padding: "11px", color: "#5AC878", fontSize: 13, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+          >
+            管理画面に戻る
+          </button>
+        )}
 
         <p style={{ color: "#5A5F6B", fontSize: 11, textAlign: "center", marginTop: 20 }}>
           日付をタップするとその場で金額を確認できます。1日に複数件の仕事も追加できます。
