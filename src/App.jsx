@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.16"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.18"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -390,10 +390,12 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
   const [editingIndex, setEditingIndex] = useState(null); // どの仕事を編集中か(nullなら新規追加)
   const [prefillJob, setPrefillJob] = useState(null); // 「人を追加する」で使う、会社・現場だけ引き継いだ下書き
   const [peekDate, setPeekDate] = useState(null);
+  const [jumpDetailIdx, setJumpDetailIdx] = useState(null); // ホームの仕事行からそのまま詳細を開く時の仕事番号
 
   const [entries, setEntries] = useState({}); // { "2026-08-07": [job, job, ...] }
   const [companies, setCompanies] = useState(["A社", "B社"]);
   const [sitePresets, setSitePresets] = useState([]); // 現場名プリセット
+  const [contactPresets, setContactPresets] = useState([]); // 担当者(名前+電話番号)のセットプリセット
   const [namePresets, setNamePresets] = useState([]); // 名前プリセット
   const [ninkuPresets, setNinkuPresets] = useState([25000, 20000, 18000]);
   const [overtimeRatePresets, setOvertimeRatePresets] = useState([2500]); // 時給換算プリセット
@@ -418,6 +420,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         setEntries(data.entries || {});
         setCompanies(data.companies || ["A社", "B社"]);
         setSitePresets(data.sitePresets || []);
+        setContactPresets(data.contactPresets || []);
         setNamePresets(data.namePresets || []);
         setNinkuPresets(data.ninkuPresets || [25000, 20000, 18000]);
         setOvertimeRatePresets(data.overtimeRatePresets || [2500]);
@@ -441,14 +444,14 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     if (loading) return;
     setSaveStatus("saving");
     try {
-      const payload = JSON.stringify({ entries, companies, sitePresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
+      const payload = JSON.stringify({ entries, companies, sitePresets, contactPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
       localStorage.setItem(STORAGE_KEY, payload);
       setSaveStatus("saved");
     } catch (e) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
+  }, [entries, companies, sitePresets, contactPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
 
   const daysInMonth = new Date(year, month, 0).getDate();
   const firstWeekday = new Date(year, month - 1, 1).getDay();
@@ -493,6 +496,11 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
   const tapDay = (k) => setPeekDate((prev) => (prev === k ? null : k));
 
   const openDayJobs = (k) => { setSelectedDate(k); setView("dayJobs"); };
+  const openJobDetail = (k, idx) => { setSelectedDate(k); setJumpDetailIdx(idx); setView("dayJobs"); };
+  // 日付画面を離れたら、直接詳細を開く指定はリセットしておく(次に別の経路で開いた時に詳細が勝手に出ないように)
+  useEffect(() => {
+    if (view !== "dayJobs") setJumpDetailIdx(null);
+  }, [view]);
 
   const addJobToDay = (dateKey, job) => {
     setEntries((prev) => {
@@ -535,6 +543,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     return (
       <DayJobsView
         dateKey={selectedDate}
+        initialDetailIdx={jumpDetailIdx}
         jobs={entries[selectedDate] || []}
         comboPresets={comboPresets}
         sitePresets={sitePresets}
@@ -588,6 +597,8 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         setCompanies={setCompanies}
         sitePresets={sitePresets}
         setSitePresets={setSitePresets}
+        contactPresets={contactPresets}
+        setContactPresets={setContactPresets}
         namePresets={namePresets}
         setNamePresets={setNamePresets}
         ninkuPresets={ninkuPresets}
@@ -785,7 +796,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
             {peekHasData && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
                 {peekJobs.map((j, idx) => (
-                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", background: "#1C1F26", borderRadius: 8, padding: "6px 10px" }}>
+                  <div key={idx} onClick={() => openJobDetail(peekDate, idx)} style={{ display: "flex", justifyContent: "space-between", background: "#1C1F26", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
                     <span style={{ color: "#C7CBD4", fontSize: 12 }}>{j.company || "未設定"}{j.site ? `　${j.site}` : ""}</span>
                     <span style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>{yen(jobTotal(j))}</span>
                   </div>
@@ -859,7 +870,7 @@ function SaveIndicator({ status, error }) {
 const iconBtnStyle = { background: "transparent", border: "none", padding: 6, cursor: "pointer", display: "flex" };
 
 // ------------------- その日の仕事一覧画面 -------------------
-function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, setSitePresets }) {
+function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, setSitePresets }) {
   const [y, m, d] = dateKey.split("-").map(Number);
   const total = dayTotal(jobs);
   const [editingCombos, setEditingCombos] = useState(false);
@@ -871,7 +882,7 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
   const [expenseQuickIdx, setExpenseQuickIdx] = useState(null); // 諸経費をクイック編集中の仕事のインデックス
   const [showQuickAdd, setShowQuickAdd] = useState(false); // 「ワンタップで追加」の中身を開いてるかどうか
   const [showCreateCombo, setShowCreateCombo] = useState(false);
-  const [detailIdx, setDetailIdx] = useState(null); // 詳細を大きく表示中の仕事のインデックス
+  const [detailIdx, setDetailIdx] = useState(initialDetailIdx ?? null); // 詳細を大きく表示中の仕事のインデックス
   const [newComboCompany, setNewComboCompany] = useState("");
   const [newComboSite, setNewComboSite] = useState("");
   const [newComboNinku, setNewComboNinku] = useState(0);
@@ -1091,11 +1102,13 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
             </button>
             <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
             <div style={{ color: "#fff", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
-            {jobs[detailIdx].site && (
-              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{jobs[detailIdx].site}</div>
-            )}
 
             <div style={{ marginTop: 22, borderTop: "1px solid #333846", paddingTop: 16 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>現場名</div>
+              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{jobs[detailIdx].site || "未入力"}</div>
+            </div>
+
+            <div style={{ marginTop: 18, borderTop: "1px solid #333846", paddingTop: 16 }}>
               <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>担当者</div>
               <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{jobs[detailIdx].contactName || "未入力"}</div>
             </div>
@@ -1367,12 +1380,20 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, sitePresets, setSitePresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
   const [contactName, setContactName] = useState(job.contactName || "");
   const [contactPhone, setContactPhone] = useState(job.contactPhone || "");
+  const [editingContacts, setEditingContacts] = useState(false);
+  const registerContactPreset = () => {
+    const name = contactName.trim();
+    const phone = contactPhone.trim();
+    if (!name && !phone) return;
+    if ((contactPresets || []).some((c) => c.name === name && c.phone === phone)) return;
+    setContactPresets([...(contactPresets || []), { name, phone }]);
+  };
   const [personName, setPersonName] = useState(job.personName || (namePresets.length > 0 ? namePresets[0] : ""));
   const [ninku, setNinku] = useState(job.ninku || 0);
   const [overtimeMode, setOvertimeMode] = useState(job.overtimeMode || "time");
@@ -1493,6 +1514,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
 
   const removeCompanyPreset = (c) => setCompanies((prev) => prev.filter((x) => x !== c));
   const removeSitePreset = (s) => setSitePresets((prev) => prev.filter((x) => x !== s));
+  const removeContactPreset = (c) => setContactPresets((prev) => prev.filter((x) => !(x.name === c.name && x.phone === c.phone)));
   const removeNamePreset = (n) => setNamePresets((prev) => prev.filter((x) => x !== n));
   const removeNinkuPreset = (v) => setNinkuPresets((prev) => prev.filter((x) => x !== v));
   const removeOvertimeRatePreset = (v) => setOvertimeRatePresets((prev) => prev.filter((x) => x !== v));
@@ -1505,6 +1527,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
     const { type, value } = confirmDelete;
     if (type === "company") removeCompanyPreset(value);
     if (type === "site") removeSitePreset(value);
+    if (type === "contact") removeContactPreset(value);
     if (type === "name") removeNamePreset(value);
     if (type === "ninku") removeNinkuPreset(value);
     if (type === "overtimeRate") removeOvertimeRatePreset(value);
@@ -1765,10 +1788,36 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
         </Section>
 
         <Section label="担当者（任意）">
+          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+            {(contactPresets || []).length > 0 && <EditToggleButton editing={editingContacts} onClick={() => setEditingContacts((v) => !v)} />}
+          </div>
+          {(contactPresets || []).length > 0 && (
+            <ChipRow>
+              {contactPresets.map((c) => (
+                <ChipWithDelete
+                  key={c.name + "|" + c.phone}
+                  editing={editingContacts}
+                  onDelete={() => requestDelete("contact", c, `${c.name}${c.phone ? `（${c.phone}）` : ""}`)}
+                >
+                  <Chip
+                    active={contactName === c.name && contactPhone === c.phone}
+                    onClick={() => { if (!editingContacts) { setContactName(c.name); setContactPhone(c.phone); } }}
+                  >
+                    {c.name}{c.phone ? `　${c.phone}` : ""}
+                  </Chip>
+                </ChipWithDelete>
+              ))}
+            </ChipRow>
+          )}
           <ManualInput placeholder="担当者の名前" value={contactName} onChange={setContactName} />
           <div style={{ marginTop: 8 }}>
             <ManualInput placeholder="担当者の電話番号（例: 090-1234-5678）" value={contactPhone} onChange={setContactPhone} />
           </div>
+          {(contactName.trim() || contactPhone.trim()) && !(contactPresets || []).some((c) => c.name === contactName.trim() && c.phone === contactPhone.trim()) && (
+            <div style={{ marginTop: 8 }}>
+              <PresetPrompt label={`「${contactName.trim() || "（名前なし）"}${contactPhone.trim() ? `　${contactPhone.trim()}` : ""}」を担当者プリセットに追加する？`} onYes={registerContactPreset} />
+            </div>
+          )}
         </Section>
 
 
