@@ -11,7 +11,10 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.28"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.31";
+
+// キーの順番が違っても同じ内容として比べるための文字列化(クラウドのjsonbは順番を保たないため)
+const canonStr = (v) => JSON.stringify(v, (k, val) => (val && typeof val === "object" && !Array.isArray(val) ? Object.keys(val).sort().reduce((o, key) => { o[key] = val[key]; return o; }, {}) : val)); // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -382,7 +385,7 @@ const emptyJob = (taxEnabled = false, taxRate = 10) => ({
   taxEnabled, taxRate,
 });
 
-function InvoiceApp({ onLogout, onBackToAdmin }) {
+function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [year, setYear] = useState(todayObj.getFullYear());
   const [month, setMonth] = useState(todayObj.getMonth() + 1);
   const [view, setView] = useState("calendar"); // calendar | dayJobs | jobEdit | invoice
@@ -399,6 +402,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
   const [relations, setRelations] = useState({ companies: [], persons: [] }); // 関係先ノート(会社枠・個人枠)
   const [askAddRelations, setAskAddRelations] = useState(true); // 担当者を関係先ノートに追加するか聞くか(設定・初期値は聞く)
   const [siteAddresses, setSiteAddresses] = useState({}); // 現場名 → 住所(現場名と住所をセットで覚える)
+  const [expenseLabelPresets, setExpenseLabelPresets] = useState(["宿泊費"]); // 諸経費の項目名プリセット
   const [namePresets, setNamePresets] = useState([]); // 名前プリセット
   const [ninkuPresets, setNinkuPresets] = useState([25000, 20000, 18000]);
   const [overtimeRatePresets, setOvertimeRatePresets] = useState([2500]); // 時給換算プリセット
@@ -415,29 +419,45 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
   const [saveStatus, setSaveStatus] = useState("idle");
   const [saveError, setSaveError] = useState("");
 
+  const hadLocalRef = useRef(false);
+  const [syncState, setSyncState] = useState("off"); // off | syncing | ok | error | unavailable
+  const [syncConflict, setSyncConflict] = useState(null); // { remote, rev }
+  const syncReadyRef = useRef(false);
+  const lastSyncedRef = useRef(null); // クラウドに入っている内容(文字列)
+  const revRef = useRef(null); // 最後に同期した時のクラウド側 updated_at
+  const pushTimerRef = useRef(null);
+  const SYNC_META_KEY = "invoice-app-sync-v1";
+
+  const applyData = (data) => {
+    setEntries(data.entries || {});
+    setCompanies(data.companies || ["A社", "B社"]);
+    setSitePresets(data.sitePresets || []);
+    setContactPresets(data.contactPresets || []);
+    setRelations(data.relations || { companies: [], persons: [] });
+    setAskAddRelations(data.askAddRelations ?? true);
+    setSiteAddresses(data.siteAddresses || {});
+    setExpenseLabelPresets(data.expenseLabelPresets || ["宿泊費"]);
+    setNamePresets(data.namePresets || []);
+    setNinkuPresets(data.ninkuPresets || [25000, 20000, 18000]);
+    setOvertimeRatePresets(data.overtimeRatePresets || [2500]);
+    setComboPresets(data.comboPresets || []);
+    setRoutes(data.routes || []);
+    setHighwayPresets(data.highwayPresets || []);
+    setProfile(data.profile || { issuerName: "", bankInfo: "", closingDay: "末日", invoiceNumber: "" });
+    setPaymentStatus(data.paymentStatus || {});
+    setPdfLayout(data.pdfLayout || "portrait");
+    setAlwaysTaxEnabled(!!data.alwaysTaxEnabled);
+    setAlwaysTaxRate(data.alwaysTaxRate || 10);
+  };
+
+  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
+
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
-        const data = JSON.parse(raw);
-        setEntries(data.entries || {});
-        setCompanies(data.companies || ["A社", "B社"]);
-        setSitePresets(data.sitePresets || []);
-        setContactPresets(data.contactPresets || []);
-        setRelations(data.relations || { companies: [], persons: [] });
-        setAskAddRelations(data.askAddRelations ?? true);
-        setSiteAddresses(data.siteAddresses || {});
-        setNamePresets(data.namePresets || []);
-        setNinkuPresets(data.ninkuPresets || [25000, 20000, 18000]);
-        setOvertimeRatePresets(data.overtimeRatePresets || [2500]);
-        setComboPresets(data.comboPresets || []);
-        setRoutes(data.routes || []);
-        setHighwayPresets(data.highwayPresets || []);
-        setProfile(data.profile || { issuerName: "", bankInfo: "", closingDay: "末日", invoiceNumber: "" });
-        setPaymentStatus(data.paymentStatus || {});
-        setPdfLayout(data.pdfLayout || "portrait");
-        setAlwaysTaxEnabled(!!data.alwaysTaxEnabled);
-        setAlwaysTaxRate(data.alwaysTaxRate || 10);
+        hadLocalRef.current = true;
+        applyData(JSON.parse(raw));
       }
     } catch (e) {
       // 初回起動、または読み込み失敗。初期状態のまま進める
@@ -450,14 +470,147 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     if (loading) return;
     setSaveStatus("saving");
     try {
-      const payload = JSON.stringify({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
+      const payload = JSON.stringify(getDataObj());
       localStorage.setItem(STORAGE_KEY, payload);
       setSaveStatus("saved");
+      // クラウド保存: 内容が変わっていたら少し待ってから送る
+      if (syncReadyRef.current && userId && canonStr(JSON.parse(payload)) !== lastSyncedRef.current) {
+        saveSyncMeta({ dirty: true });
+        if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = setTimeout(() => pushToCloud(payload), 2500);
+      }
     } catch (e) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
+  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
+
+  // ---------- クラウド保存(同期) ----------
+  const readSyncMeta = () => {
+    try {
+      const m = JSON.parse(localStorage.getItem(SYNC_META_KEY) || "null");
+      return m && m.uid === userId ? m : { uid: userId, rev: null, dirty: false };
+    } catch (e) { return { uid: userId, rev: null, dirty: false }; }
+  };
+  const saveSyncMeta = (patch) => {
+    try {
+      const m = { ...readSyncMeta(), ...patch, uid: userId };
+      localStorage.setItem(SYNC_META_KEY, JSON.stringify(m));
+    } catch (e) { /* 無視 */ }
+  };
+
+  const pushToCloud = async (payload) => {
+    if (!userId) return;
+    setSyncState("syncing");
+    try {
+      const { data: cur, error: selErr } = await supabase.from("app_data").select("updated_at").eq("user_id", userId).maybeSingle();
+      if (selErr) throw selErr;
+      if (cur && revRef.current && cur.updated_at !== revRef.current) {
+        // 他の端末が先に更新していた
+        const { data: full } = await supabase.from("app_data").select("data, updated_at").eq("user_id", userId).maybeSingle();
+        setSyncConflict({ remote: full.data, rev: full.updated_at });
+        setSyncState("error");
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const { data: saved, error } = await supabase
+        .from("app_data")
+        .upsert({ user_id: userId, data: JSON.parse(payload), updated_at: nowIso })
+        .select("updated_at")
+        .single();
+      if (error) throw error;
+      revRef.current = saved.updated_at;
+      lastSyncedRef.current = canonStr(JSON.parse(payload));
+      saveSyncMeta({ rev: saved.updated_at, dirty: false });
+      setSyncState("ok");
+    } catch (e) {
+      setSyncState("error");
+    }
+  };
+
+  useEffect(() => {
+    if (loading || !userId) return;
+    let cancelled = false;
+    (async () => {
+      setSyncState("syncing");
+      try {
+        const { data: remote, error } = await supabase.from("app_data").select("data, updated_at").eq("user_id", userId).maybeSingle();
+        if (cancelled) return;
+        if (error) {
+          setSyncState("unavailable");
+          return;
+        }
+        const meta = readSyncMeta();
+        const localPayload = JSON.stringify(getDataObj());
+        if (!remote) {
+          syncReadyRef.current = true;
+          if (hadLocalRef.current) await pushToCloud(localPayload);
+          else setSyncState("ok");
+          return;
+        }
+        revRef.current = remote.updated_at;
+        if (!hadLocalRef.current) {
+          applyData(remote.data);
+          lastSyncedRef.current = canonStr(remote.data);
+          saveSyncMeta({ rev: remote.updated_at, dirty: false });
+          syncReadyRef.current = true;
+          setSyncState("ok");
+          return;
+        }
+        if (meta.rev === remote.updated_at) {
+          syncReadyRef.current = true;
+          if (meta.dirty) await pushToCloud(localPayload);
+          else { lastSyncedRef.current = canonStr(JSON.parse(localPayload)); setSyncState("ok"); }
+          return;
+        }
+        if (meta.rev && !meta.dirty) {
+          applyData(remote.data);
+          lastSyncedRef.current = canonStr(remote.data);
+          saveSyncMeta({ rev: remote.updated_at, dirty: false });
+          syncReadyRef.current = true;
+          setSyncState("ok");
+          return;
+        }
+        setSyncConflict({ remote: remote.data, rev: remote.updated_at });
+      } catch (e) {
+        if (!cancelled) setSyncState("unavailable");
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [loading, userId]);
+
+  const resolveConflict = async (useCloud) => {
+    const c = syncConflict;
+    setSyncConflict(null);
+    revRef.current = c.rev;
+    syncReadyRef.current = true;
+    if (useCloud) {
+      applyData(c.remote);
+      lastSyncedRef.current = canonStr(c.remote);
+      saveSyncMeta({ rev: c.rev, dirty: false });
+      setSyncState("ok");
+    } else {
+      await pushToCloud(JSON.stringify(getDataObj()));
+    }
+  };
+
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(getDataObj(), null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const d = new Date();
+    a.href = url;
+    a.download = `genbacho-backup-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+  const importData = (text) => {
+    const d = JSON.parse(text);
+    if (!d || typeof d !== "object" || typeof d.entries !== "object") throw new Error("現場帳のバックアップファイルではありません");
+    applyData(d);
+  };
 
   const daysInMonth = new Date(year, month, 0).getDate();
   const firstWeekday = new Date(year, month - 1, 1).getDay();
@@ -536,6 +689,10 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
     setComboPresets((prev) => prev.filter((p) => p.id !== id));
   };
 
+  if (syncConflict) {
+    return <SyncConflictScreen onChoose={resolveConflict} />;
+  }
+
   if (loading) {
     return (
       <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -571,6 +728,8 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
           if (!jobs[idx]) return;
           updateJobInDay(selectedDate, idx, { ...jobs[idx], site });
         }}
+        expenseLabelPresets={expenseLabelPresets}
+        setExpenseLabelPresets={setExpenseLabelPresets}
         onUpdateCosts={(idx, patch) => {
           const jobs = entries[selectedDate] || [];
           if (!jobs[idx]) return;
@@ -615,6 +774,8 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         askAddRelations={askAddRelations}
         siteAddresses={siteAddresses}
         setSiteAddresses={setSiteAddresses}
+        expenseLabelPresets={expenseLabelPresets}
+        setExpenseLabelPresets={setExpenseLabelPresets}
         setContactPresets={setContactPresets}
         namePresets={namePresets}
         setNamePresets={setNamePresets}
@@ -733,6 +894,9 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
         setAskAddRelations={setAskAddRelations}
         onLogout={onLogout}
         onBackToAdmin={onBackToAdmin}
+        syncState={syncState}
+        onExport={exportData}
+        onImport={importData}
       />
     );
   }
@@ -907,7 +1071,7 @@ function SaveIndicator({ status, error }) {
 const iconBtnStyle = { background: "transparent", border: "none", padding: 6, cursor: "pointer", display: "flex" };
 
 // ------------------- その日の仕事一覧画面 -------------------
-function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onBackToCalendar, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, onUpdateCosts, setSitePresets }) {
+function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onBackToCalendar, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, onUpdateCosts, expenseLabelPresets, setExpenseLabelPresets, setSitePresets }) {
   const [y, m, d] = dateKey.split("-").map(Number);
   const total = dayTotal(jobs);
   const [editingCombos, setEditingCombos] = useState(false);
@@ -1255,6 +1419,8 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
       {expenseQuickIdx !== null && jobs[expenseQuickIdx] && (
         <QuickCostModal
           job={jobs[expenseQuickIdx]}
+          expenseLabelPresets={expenseLabelPresets}
+          setExpenseLabelPresets={setExpenseLabelPresets}
           onClose={() => setExpenseQuickIdx(null)}
           onSave={(patch) => { onUpdateCosts(expenseQuickIdx, patch); setExpenseQuickIdx(null); }}
         />
@@ -1378,7 +1544,27 @@ function QuickExpenseModal({ job, onClose, onSave }) {
 }
 
 // ------------------- 費用・残業をまとめて編集する画面(残業代・燃料費・諸経費) -------------------
-function QuickCostModal({ job, onClose, onSave }) {
+// 最初は閉じていて、タップした時だけ中身(入力欄)が開く折りたたみ枠
+function FoldSection({ title, summary, children }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ marginTop: 10 }}>
+      <button
+        onClick={() => setOpen((v) => !v)}
+        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "9px 12px", color: "#C7CBD4", fontWeight: 800, fontSize: 13, cursor: "pointer" }}
+      >
+        <span>{title}</span>
+        <span style={{ display: "flex", alignItems: "center", gap: 6, color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>
+          {summary}
+          {open ? <ChevronUp size={16} color="#F5A623" /> : <ChevronDown size={16} color="#8A8F9C" />}
+        </span>
+      </button>
+      {open && <div style={{ marginTop: 8 }}>{children}</div>}
+    </div>
+  );
+}
+
+function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseLabelPresets }) {
   const [expenses, setExpenses] = useState(job.expenses && job.expenses.length ? job.expenses : []);
   const [transports, setTransports] = useState(job.transports && job.transports.length ? job.transports : []);
   const [otMode, setOtMode] = useState(job.overtimeMode || "time");
@@ -1415,7 +1601,7 @@ function QuickCostModal({ job, onClose, onSave }) {
       <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 2 }}>費用・残業を編集</div>
       <div style={{ color: "#8A8F9C", fontSize: 11 }}>{job.company || "未設定"}{job.site ? `　${job.site}` : ""}</div>
 
-      {title("残業代")}
+      <FoldSection title="残業代" summary={yen(otAmount)}>
       <ChipRow>
         <Chip active={otMode === "time"} onClick={() => setOtMode("time")}>時間で計算</Chip>
         <Chip active={otMode === "manual"} onClick={() => setOtMode("manual")}>金額を直接入力</Chip>
@@ -1431,8 +1617,9 @@ function QuickCostModal({ job, onClose, onSave }) {
         </div>
       )}
       <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>残業代 {yen(otAmount)}</div>
+      </FoldSection>
 
-      {title("燃料費（距離×単価）")}
+      <FoldSection title="燃料費" summary={`${transports.length}件 ・ ${yen(transportsTotal(transports))}`}>
       {transports.map((t) => (
         <div key={t.id} style={box}>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -1455,16 +1642,18 @@ function QuickCostModal({ job, onClose, onSave }) {
       {transports.length > 0 && (
         <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>燃料費 小計 {yen(transportsTotal(transports))}</div>
       )}
+      </FoldSection>
 
-      {title("諸経費")}
+      <FoldSection title="諸経費" summary={`${expenses.length}件 ・ ${yen(expensesTotal(expenses))}`}>
       <ChipRow>
-        {EXPENSE_LABEL_PRESETS.map((label) => (
+        {expenseLabelPresets.map((label) => (
           <Chip key={label} onClick={() => addExpense(label)}>{label}</Chip>
         ))}
         <Chip onClick={() => addExpense("")} isAdd><Plus size={14} /> その他</Chip>
       </ChipRow>
       {expenses.map((e) => (
-        <div key={e.id} style={{ ...box, flexDirection: "row", alignItems: "center", marginTop: 8 }}>
+        <div key={e.id} style={{ marginTop: 8 }}>
+        <div style={{ ...box, flexDirection: "row", alignItems: "center", marginBottom: 0 }}>
           <input value={e.label} onChange={(ev) => updExpense(e.id, { label: ev.target.value })} placeholder="項目名" style={numInput} />
           <input
             type="text" inputMode="numeric" placeholder="0"
@@ -1475,10 +1664,20 @@ function QuickCostModal({ job, onClose, onSave }) {
           <span style={{ color: "#8A8F9C", fontSize: 11 }}>円</span>
           <button onClick={() => delExpense(e.id)} style={relSmallBtn}><Trash2 size={15} color="#8A8F9C" /></button>
         </div>
+        {e.label.trim() && !expenseLabelPresets.includes(e.label.trim()) && (
+          <button
+            onClick={() => setExpenseLabelPresets([...expenseLabelPresets, e.label.trim()])}
+            style={{ background: "none", border: "none", color: "#F5A623", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0" }}
+          >
+            ＋「{e.label.trim()}」を諸経費のプリセットに登録
+          </button>
+        )}
+        </div>
       ))}
       {expenses.length > 0 && (
         <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>諸経費 小計 {yen(expensesTotal(expenses))}</div>
       )}
+      </FoldSection>
 
       <button onClick={save} style={{ ...modalBtnStyle, marginTop: 18 }}>この内容で保存する</button>
     </Modal>
@@ -1522,7 +1721,7 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, onSave, onBack, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
@@ -1664,6 +1863,7 @@ function JobDetail({ dateKey, job, onSave, onBack, relations, setRelations, askA
   const [showAddOvertimeRate, setShowAddOvertimeRate] = useState(false);
   const [newOvertimeRateValue, setNewOvertimeRateValue] = useState("");
   const [showAddExpense, setShowAddExpense] = useState(false);
+  const [saveExpenseLabelPreset, setSaveExpenseLabelPreset] = useState(false);
   const [newExpenseLabel, setNewExpenseLabel] = useState("");
   const [newExpenseAmount, setNewExpenseAmount] = useState("");
   const [comboSaved, setComboSaved] = useState(false);
@@ -1764,7 +1964,9 @@ function JobDetail({ dateKey, job, onSave, onBack, relations, setRelations, askA
   };
   const addCustomExpense = () => {
     if (!newExpenseLabel.trim()) return;
-    setExpenses((prev) => [...prev, { id: Date.now(), label: newExpenseLabel.trim(), amount: Number(newExpenseAmount || 0) }]);
+    const label = newExpenseLabel.trim();
+    if (saveExpenseLabelPreset && !expenseLabelPresets.includes(label)) setExpenseLabelPresets([...expenseLabelPresets, label]);
+    setExpenses((prev) => [...prev, { id: Date.now(), label, amount: Number(newExpenseAmount || 0) }]);
     setShowAddExpense(false);
     setNewExpenseLabel("");
     setNewExpenseAmount("");
@@ -2138,7 +2340,7 @@ function JobDetail({ dateKey, job, onSave, onBack, relations, setRelations, askA
         <Section collapsible label="諸経費">
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>タップですぐ追加（人工・残業代を含め、下のリストで自由に編集できます）</div>
           <ChipRow>
-            {EXPENSE_LABEL_PRESETS.map((label) => (
+            {expenseLabelPresets.map((label) => (
               <Chip key={label} onClick={() => addExpenseQuick(label)}>{label}</Chip>
             ))}
             <Chip onClick={() => setShowAddExpense(true)} isAdd><Plus size={14} /> その他</Chip>
@@ -2429,6 +2631,9 @@ function JobDetail({ dateKey, job, onSave, onBack, relations, setRelations, askA
           <input autoFocus value={newExpenseLabel} onChange={(e) => setNewExpenseLabel(e.target.value)} placeholder="例: 駐車場代" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額</div>
           <input type="text" inputMode="numeric" value={newExpenseAmount} onChange={(e) => setNewExpenseAmount(e.target.value.replace(/[^0-9]/g, ""))} placeholder="例: 500" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+          <div style={{ marginTop: 12 }}>
+            <Chip active={saveExpenseLabelPreset} onClick={() => setSaveExpenseLabelPreset((v) => !v)}>次回からプリセットに登録する{saveExpenseLabelPreset ? "✓" : ""}</Chip>
+          </div>
           <button onClick={addCustomExpense} style={modalBtnStyle}>追加する</button>
         </Modal>
       )}
@@ -3465,9 +3670,41 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport }) {
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [showLegal, setShowLegal] = useState(false);
+  const [restoreMsg, setRestoreMsg] = useState("");
+  const [pendingRestore, setPendingRestore] = useState(null);
+  const [pwMsg, setPwMsg] = useState("");
+  const fileRef = useRef(null);
+  const syncLabel = { off: "—", syncing: "保存中…", ok: "クラウドに保存済み", error: "クラウド保存に失敗（あとで自動で再試行）", unavailable: "クラウド保存は準備中（この端末には保存されています）" }[syncState || "off"];
+  const pickFile = (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => {
+      try {
+        const d = JSON.parse(String(r.result));
+        if (!d || typeof d.entries !== "object") throw new Error("x");
+        setPendingRestore(String(r.result));
+        setRestoreMsg("");
+      } catch (err) {
+        setRestoreMsg("このファイルは現場帳のバックアップではないようです。");
+      }
+    };
+    r.readAsText(f);
+  };
+  const sendPwMail = async () => {
+    setPwMsg("送信中…");
+    const { data } = await supabase.auth.getUser();
+    const em = data && data.user && data.user.email;
+    if (!em) { setPwMsg("メールアドレスを取得できませんでした。"); return; }
+    const { error } = await supabase.auth.resetPasswordForEmail(em, { redirectTo: window.location.origin });
+    setPwMsg(error ? "送信できませんでした：" + error.message : em + " に変更用のメールを送りました。メールのリンクから新しいパスワードを設定してください。");
+  };
+  if (showLegal) return <LegalView onBack={() => setShowLegal(false)} />;
   return (
     <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
@@ -3512,6 +3749,45 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             <Chip active={pdfLayout === "portrait"} onClick={() => setPdfLayout("portrait")}>縦表示（今まで通り）</Chip>
             <Chip active={pdfLayout === "landscape"} onClick={() => setPdfLayout("landscape")}>横表示</Chip>
           </ChipRow>
+        </Section>
+
+        <Section label="データのバックアップ">
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            クラウド状態：<span style={{ color: syncState === "ok" ? "#5AC878" : "#C7CBD4" }}>{syncLabel}</span><br />
+            念のため、データをファイルに書き出して保管することもできます。復元すると今のデータはバックアップの内容に置き換わります。
+          </div>
+          <ChipRow>
+            <Chip active={false} onClick={onExport}>データを書き出す</Chip>
+            <Chip active={false} onClick={() => fileRef.current && fileRef.current.click()}>ファイルから復元</Chip>
+          </ChipRow>
+          <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickFile} style={{ display: "none" }} />
+          {restoreMsg && <div style={{ color: "#FF6B6B", fontSize: 12, marginTop: 8 }}>{restoreMsg}</div>}
+          {pendingRestore && (
+            <div style={{ marginTop: 10, background: "#242832", border: "1px solid #F5A623", borderRadius: 10, padding: 12 }}>
+              <div style={{ color: "#fff", fontSize: 13, fontWeight: 700, marginBottom: 8 }}>今のデータを、このファイルの内容に置き換えますか？</div>
+              <ChipRow>
+                <Chip active onClick={() => { try { onImport(pendingRestore); setRestoreMsg("復元しました。"); } catch (e) { setRestoreMsg("復元に失敗しました：" + e.message); } setPendingRestore(null); }}>置き換える</Chip>
+                <Chip active={false} onClick={() => setPendingRestore(null)}>やめる</Chip>
+              </ChipRow>
+            </div>
+          )}
+        </Section>
+
+        {onLogout && (
+          <Section label="パスワードの変更">
+            <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>登録のメールアドレスに、変更用のリンクを送ります。</div>
+            <Chip active={false} onClick={sendPwMail}>変更用メールを送る</Chip>
+            {pwMsg && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{pwMsg}</div>}
+          </Section>
+        )}
+
+        <Section label="規約・使い方">
+          <button
+            onClick={() => setShowLegal(true)}
+            style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#C7CBD4", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+          >
+            使い方・利用規約・プライバシー・特商法表記
+          </button>
         </Section>
 
         {onLogout && (
@@ -4194,6 +4470,101 @@ function RecentPresetChips({ items, renderItem, trailing }) {
 }
 const modalBtnStyle = { marginTop: 12, width: "100%", background: "#F5A623", border: "none", borderRadius: 10, padding: "11px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" };
 
+const LEGAL_DOCS = {
+  guide: {
+    tab: "使い方",
+    body: [
+      ["はじめに", "現場帳は、カレンダーに仕事を入れていくだけで、月末にワンタップで請求書（PDF）が作れるアプリです。"],
+      ["仕事を入れる", "カレンダーの日付をタップして、会社・現場・人工などを入力します。よく使う項目はプリセットとして覚えてくれます。"],
+      ["請求書を作る", "月末に請求書のボタンを押すと、その月の仕事から会社ごとの請求書が作れます。"],
+      ["関係先ノート", "会社や知り合いの電話番号・メモを残せます。タップで電話もできます。"],
+      ["データの保管", "データはこの端末に保存され、同時にクラウドにも自動で保存されます。設定の「データを書き出す」で、ファイルとして保管もできます。"],
+      ["パスワードを忘れた時", "ログイン画面の「パスワードを忘れた方」から、登録のメールアドレスにリンクを送れます。"],
+    ],
+  },
+  terms: {
+    tab: "利用規約",
+    body: [
+      ["※ご注意", "この文章は発行者が内容を確認して整えるための下書きです。正式な公開前に必ず見直してください。"],
+      ["第1条（適用）", "この規約は、【事業者名】（以下「当方」）が提供する「現場帳」（以下「本サービス」）の利用条件を定めるものです。登録した方（以下「利用者」）は、この規約に同意したものとして本サービスを利用します。"],
+      ["第2条（登録）", "利用者は、正しいメールアドレスで登録し、パスワードを自分で管理します。第三者に使わせてはいけません。"],
+      ["第3条（料金）", "料金・無料期間・支払い方法は、本サービスの申込画面または当方が別に示すものによります。"],
+      ["第4条（禁止事項）", "法律に反する利用、他の利用者や当方に迷惑をかける行為、本サービスの運営を妨げる行為、不正アクセスを禁止します。"],
+      ["第5条（データ）", "入力したデータの権利は利用者にあります。当方はデータの消失に備えて努力しますが、完全な保管を保証するものではありません。大切なデータは書き出して保管してください。"],
+      ["第6条（停止・解約）", "利用者はいつでも解約できます。規約に違反した場合や料金が支払われない場合、当方は利用を止めることがあります。"],
+      ["第7条（免責）", "請求書の内容（金額・税・登録番号など）は利用者が確認する責任を負います。本サービスの利用で生じた損害について、当方は故意または重大な過失がある場合を除き責任を負いません。"],
+      ["第8条（変更）", "この規約は必要に応じて変更することがあります。変更後に利用を続けた場合、変更に同意したものとします。"],
+    ],
+  },
+  privacy: {
+    tab: "プライバシー",
+    body: [
+      ["※ご注意", "この文章は発行者が内容を確認して整えるための下書きです。正式な公開前に必ず見直してください。"],
+      ["集める情報", "メールアドレス、会社名（屋号）、利用者が入力した仕事・請求・関係先などのデータ。"],
+      ["使う目的", "ログイン・本人確認、サービスの提供、データの保管、お問い合わせへの対応、料金の請求のために使います。"],
+      ["第三者への提供", "法令に基づく場合を除き、本人の同意なく第三者に渡しません。ただし、サービス運営のために次の事業者のサービスを利用します：データベース・認証（Supabase）、配信（Vercel）、メール送信、決済（Stripe）。"],
+      ["保管と削除", "データは暗号化された通信でクラウドに保存します。解約後、ご希望があればデータを削除します。"],
+      ["お問い合わせ", "【連絡先メールアドレス】"],
+    ],
+  },
+  law: {
+    tab: "特商法表記",
+    body: [
+      ["※ご注意", "有料で販売を始める前に、下の【 】の部分を実際の内容に書き換えてください。"],
+      ["販売事業者", "【氏名または事業者名】"],
+      ["運営責任者", "【氏名】"],
+      ["所在地・電話番号", "【請求があった場合、遅滞なく開示します】（個人事業の場合の取り扱いは、事前に確認してください）"],
+      ["連絡先", "【メールアドレス】"],
+      ["販売価格", "【月額　円（税込）】"],
+      ["支払い方法・時期", "クレジットカード。申込時に登録し、以降は毎月自動で請求されます。"],
+      ["サービスの提供時期", "お申し込み後すぐにご利用いただけます。"],
+      ["解約・返金", "いつでも解約できます。解約後は次回の請求から停止します。支払い済みの期間の返金は原則行いません。"],
+    ],
+  },
+};
+
+function LegalView({ onBack, startTab }) {
+  const [tab, setTab] = useState(startTab || "guide");
+  const doc = LEGAL_DOCS[tab];
+  return (
+    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+      <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
+          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>使い方・規約</div>
+        </div>
+        <ChipRow>
+          {Object.entries(LEGAL_DOCS).map(([k, d]) => (
+            <Chip key={k} active={tab === k} onClick={() => setTab(k)}>{d.tab}</Chip>
+          ))}
+        </ChipRow>
+        <div style={{ marginTop: 16 }}>
+          {doc.body.map(([h, t]) => (
+            <div key={h} style={{ marginBottom: 14 }}>
+              <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800, marginBottom: 4 }}>{h}</div>
+              <div style={{ color: "#C7CBD4", fontSize: 13, lineHeight: 1.8 }}>{t}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SyncConflictScreen({ onChoose }) {
+  const btn = { width: "100%", borderRadius: 12, padding: "14px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer", marginBottom: 10, border: "1px solid #3A3F4C", background: "#242832", color: "#fff" };
+  return (
+    <FullScreenCenter>
+      <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10, textAlign: "center" }}>データが2か所にあります</div>
+      <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 18, textAlign: "center" }}>
+        この端末のデータと、クラウドに保存されているデータが違っています。どちらを使いますか？選ばなかった方は上書きされます。
+      </div>
+      <button style={btn} onClick={() => onChoose(false)}>この端末のデータを使う<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>クラウドの内容を、この端末の内容で置き換えます</div></button>
+      <button style={btn} onClick={() => onChoose(true)}>クラウドのデータを使う<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>この端末の内容を、クラウドの内容で置き換えます</div></button>
+    </FullScreenCenter>
+  );
+}
+
 function FullScreenCenter({ children }) {
   return (
     <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px 16px", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
@@ -4210,6 +4581,8 @@ function LoginScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [signedUp, setSignedUp] = useState(false);
+  const [resetSent, setResetSent] = useState(false);
+  const [showLegal, setShowLegal] = useState(false);
   const handleLogin = async (e) => {
     e.preventDefault();
     if (!email || !password) return;
@@ -4228,36 +4601,65 @@ function LoginScreen() {
     setLoading(true);
     setError("");
 
-    const { data, error: signUpError } = await supabase.auth.signUp({ email: email.trim(), password });
-    if (signUpError || !data.user) {
+    if (password.length < 8) {
       setLoading(false);
-      setError(signUpError ? signUpError.message : "登録に失敗しました。");
+      setError("パスワードは8文字以上にしてください。");
       return;
     }
-
-    const { error: insertError } = await supabase.from("companies").insert({
-      user_id: data.user.id,
-      company_name: companyName,
+    const { data, error: signUpError } = await supabase.auth.signUp({
       email: email.trim(),
-      is_active: false,
+      password,
+      options: { data: { company_name: companyName.trim() }, emailRedirectTo: window.location.origin },
     });
-
     setLoading(false);
-    if (insertError) {
-      setError("アカウントは作成できましたが、登録情報の保存に失敗しました：" + insertError.message);
+    if (signUpError) {
+      setError(signUpError.message.toLowerCase().includes("already") ? "このメールアドレスはすでに登録されています。ログインしてください。" : "登録できませんでした：" + signUpError.message);
       return;
     }
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      setError("このメールアドレスはすでに登録されています。ログインしてください。");
+      return;
+    }
+    // 会社の登録情報は、メール確認後の最初のログイン時に自動で作られる
     setSignedUp(true);
+  };
+
+  const handleForgot = async (e) => {
+    e.preventDefault();
+    if (!email) return;
+    setLoading(true);
+    setError("");
+    const { error: rErr } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo: window.location.origin });
+    setLoading(false);
+    if (rErr) { setError("送信できませんでした：" + rErr.message); return; }
+    setResetSent(true);
   };
 
   if (signedUp) {
     return (
       <FullScreenCenter>
         <div style={{ textAlign: "center" }}>
-          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>登録を受け付けました</div>
+          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>確認メールを送りました</div>
           <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7 }}>
-            発行元での確認が済み次第、ご利用いただけるようになります。今しばらくお待ちください。
+            {email} に届いたメールのリンクを開いて、登録を完了してください。そのあとログインすると、発行元の確認待ちになります。確認が済み次第ご利用いただけます。
+            <br />メールが届かない時は、迷惑メールフォルダも見てみてください。
           </div>
+        </div>
+      </FullScreenCenter>
+    );
+  }
+
+  if (showLegal) return <LegalView onBack={() => setShowLegal(false)} startTab="terms" />;
+
+  if (resetSent) {
+    return (
+      <FullScreenCenter>
+        <div style={{ textAlign: "center" }}>
+          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>メールを送りました</div>
+          <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 20 }}>
+            {email} に届いたメールのリンクから、新しいパスワードを設定してください。
+          </div>
+          <button onClick={() => { setResetSent(false); setMode("login"); }} style={{ background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 24px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログイン画面に戻る</button>
         </div>
       </FullScreenCenter>
     );
@@ -4266,7 +4668,23 @@ function LoginScreen() {
   return (
     <FullScreenCenter>
       <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 24px", textAlign: "center" }}>現場帳</h1>
-      {mode === "login" ? (
+      {mode === "forgot" ? (
+        <form onSubmit={handleForgot} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ color: "#8A8F9C", fontSize: 12, lineHeight: 1.6 }}>登録したメールアドレスに、パスワードを設定し直すリンクを送ります。</div>
+          <input
+            type="email" autoComplete="username" placeholder="メールアドレス" value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+          />
+          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          <button
+            type="submit" disabled={loading}
+            style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
+          >
+            {loading ? "送信中…" : "メールを送る"}
+          </button>
+        </form>
+      ) : mode === "login" ? (
         <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <input
             type="email" autoComplete="username" placeholder="メールアドレス" value={email}
@@ -4312,12 +4730,58 @@ function LoginScreen() {
           </button>
         </form>
       )}
+      {mode === "login" && (
+        <button
+          onClick={() => { setMode("forgot"); setError(""); }}
+          style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 16, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
+        >
+          パスワードを忘れた方
+        </button>
+      )}
       <button
         onClick={() => { setMode((m) => (m === "login" ? "signup" : "login")); setError(""); }}
-        style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 18, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
+        style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 14, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
       >
         {mode === "login" ? "はじめての方はこちら（新規登録）" : "ログインはこちら"}
       </button>
+      {mode === "signup" && (
+        <div style={{ color: "#6B7080", fontSize: 11, textAlign: "center", marginTop: 12, lineHeight: 1.6 }}>
+          登録すると<button onClick={() => setShowLegal(true)} style={{ background: "none", border: "none", color: "#F5A623", fontSize: 11, cursor: "pointer", textDecoration: "underline", padding: 0 }}>利用規約・プライバシー</button>に同意したものとします。
+        </div>
+      )}
+    </FullScreenCenter>
+  );
+}
+
+function RecoveryScreen({ onDone }) {
+  const [pw, setPw] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async (e) => {
+    e.preventDefault();
+    if (pw.length < 8) { setError("パスワードは8文字以上にしてください。"); return; }
+    setLoading(true);
+    setError("");
+    const { error: uErr } = await supabase.auth.updateUser({ password: pw });
+    setLoading(false);
+    if (uErr) { setError("変更できませんでした：" + uErr.message); return; }
+    onDone();
+  };
+  return (
+    <FullScreenCenter>
+      <h1 style={{ color: "#F5A623", fontSize: 22, fontWeight: 800, margin: "0 0 8px", textAlign: "center" }}>新しいパスワード</h1>
+      <div style={{ color: "#8A8F9C", fontSize: 12, textAlign: "center", marginBottom: 18 }}>8文字以上で設定してください。</div>
+      <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <input
+          type="password" autoComplete="new-password" placeholder="新しいパスワード" value={pw}
+          onChange={(e) => setPw(e.target.value)}
+          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
+        />
+        {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+        <button type="submit" disabled={loading} style={{ width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: "pointer", opacity: loading ? 0.7 : 1 }}>
+          {loading ? "変更中…" : "パスワードを変更する"}
+        </button>
+      </form>
     </FullScreenCenter>
   );
 }
@@ -4346,6 +4810,7 @@ export default function AuthGate() {
   const [session, setSession] = useState(null);
   const [accessState, setAccessState] = useState("checking"); // checking | active | inactive | error
   const [adminView, setAdminView] = useState("admin"); // admin | calendar （管理者アカウントだけが使う、画面切り替え用）
+  const [recovery, setRecovery] = useState(false); // パスワード再設定のリンクから来た時
 
   useEffect(() => {
     let mounted = true;
@@ -4354,7 +4819,8 @@ export default function AuthGate() {
       setSession(data.session || null);
       setAuthLoading(false);
     });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, newSession) => {
+      if (event === "PASSWORD_RECOVERY") setRecovery(true);
       setSession(newSession || null);
     });
     return () => {
@@ -4375,9 +4841,20 @@ export default function AuthGate() {
       .select("is_active")
       .eq("user_id", session.user.id)
       .maybeSingle()
-      .then(({ data, error }) => {
+      .then(async ({ data, error }) => {
         if (cancelled) return;
-        if (error || !data) {
+        if (!error && !data) {
+          // メール確認後の初回ログイン：会社の登録情報をここで作る(承認待ちの状態で)
+          const meta = session.user.user_metadata || {};
+          await supabase.from("companies").insert({
+            user_id: session.user.id,
+            company_name: meta.company_name || session.user.email,
+            email: session.user.email,
+            is_active: false,
+          });
+          if (cancelled) return;
+          setAccessState("inactive");
+        } else if (error || !data) {
           setAccessState("inactive");
         } else {
           setAccessState(data.is_active ? "active" : "inactive");
@@ -4405,9 +4882,13 @@ export default function AuthGate() {
     return <LoginScreen />;
   }
 
+  if (recovery) {
+    return <RecoveryScreen onDone={() => setRecovery(false)} />;
+  }
+
   if (session.user.id === ADMIN_USER_ID) {
     if (adminView === "calendar") {
-      return <InvoiceApp onLogout={handleLogout} onBackToAdmin={() => setAdminView("admin")} />;
+      return <InvoiceApp userId={session.user.id} onLogout={handleLogout} onBackToAdmin={() => setAdminView("admin")} />;
     }
     return <AdminPanel onLogout={handleLogout} onOpenCalendar={() => setAdminView("calendar")} />;
   }
@@ -4425,5 +4906,5 @@ export default function AuthGate() {
     return <SuspendedScreen onLogout={handleLogout} />;
   }
 
-  return <InvoiceApp onLogout={handleLogout} />;
+  return <InvoiceApp userId={session.user.id} onLogout={handleLogout} />;
 }
