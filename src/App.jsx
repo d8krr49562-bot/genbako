@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.14"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.16"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -377,7 +377,7 @@ const emptyTransport = () => ({ id: Date.now() + Math.random(), memo: "", km: ""
 const emptyHighway = () => ({ id: Date.now() + Math.random(), fromIC: "", toIC: "", amount: "", roundTrip: false });
 
 const emptyJob = (taxEnabled = false, taxRate = 10) => ({
-  company: "", site: "", siteAddress: "", personName: "", ninku: 0, overtimeMode: "time", overtimeMin: 0,
+  company: "", site: "", siteAddress: "", contactName: "", contactPhone: "", personName: "", ninku: 0, overtimeMode: "time", overtimeMin: 0,
   overtimeRatePerHour: 2500, overtimeAmount: 0, expenses: [], transports: [], highways: [], extraPeople: [], memo: "",
   taxEnabled, taxRate,
 });
@@ -871,6 +871,7 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
   const [expenseQuickIdx, setExpenseQuickIdx] = useState(null); // 諸経費をクイック編集中の仕事のインデックス
   const [showQuickAdd, setShowQuickAdd] = useState(false); // 「ワンタップで追加」の中身を開いてるかどうか
   const [showCreateCombo, setShowCreateCombo] = useState(false);
+  const [detailIdx, setDetailIdx] = useState(null); // 詳細を大きく表示中の仕事のインデックス
   const [newComboCompany, setNewComboCompany] = useState("");
   const [newComboSite, setNewComboSite] = useState("");
   const [newComboNinku, setNewComboNinku] = useState(0);
@@ -1011,7 +1012,7 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
             {jobs.map((j, idx) => (
               <div key={idx} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <button onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0 }}>
+                  <div onClick={() => setDetailIdx(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0, minWidth: 0 }}>
                     <div style={{ color: "#fff", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
                       {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
                       {j.extraPeople && j.extraPeople.length > 0 && (
@@ -1025,10 +1026,22 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
                         {[j.personName, ...(j.extraPeople || []).map((p) => p.name)].filter(Boolean).join("・")}
                       </div>
                     )}
+                    {(j.contactName || j.contactPhone) && (
+                      <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 3 }}>担当：{j.contactName || "－"}{j.contactPhone ? `　${j.contactPhone}` : ""}</div>
+                    )}
+                    {j.siteAddress && (
+                      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>住所：{j.siteAddress}</div>
+                    )}
+                    {j.memo && (
+                      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>内容：{j.memo}</div>
+                    )}
                     <div style={{ color: "#6B7280", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 税金${yen(totalTax(j))}` : ""}</div>
-                  </button>
+                  </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <span style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{yen(jobTotal(j))}</span>
+                    <button onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}>
+                      <Pencil size={15} color="#8A8F9C" />
+                    </button>
                     <button onClick={() => setConfirmRemoveIdx(idx)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}>
                       <Trash2 size={15} color="#5A5F6B" />
                     </button>
@@ -1068,6 +1081,66 @@ function DayJobsView({ dateKey, jobs, comboPresets, sitePresets, companies, nink
             </button>
           </div>
         </Modal>
+      )}
+
+      {detailIdx !== null && jobs[detailIdx] && (
+        <div onClick={() => setDetailIdx(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 60, overflowY: "auto", padding: "24px 14px" }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520, margin: "0 auto", background: "#242832", borderRadius: 18, padding: "22px 20px 30px", border: "1px solid #F5A623", position: "relative" }}>
+            <button onClick={() => setDetailIdx(null)} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}>
+              <X size={24} color="#8A8F9C" />
+            </button>
+            <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
+            <div style={{ color: "#fff", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
+            {jobs[detailIdx].site && (
+              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{jobs[detailIdx].site}</div>
+            )}
+
+            <div style={{ marginTop: 22, borderTop: "1px solid #333846", paddingTop: 16 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>担当者</div>
+              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{jobs[detailIdx].contactName || "未入力"}</div>
+            </div>
+
+            <div style={{ marginTop: 18 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>電話番号</div>
+              {jobs[detailIdx].contactPhone ? (
+                <a href={`tel:${jobs[detailIdx].contactPhone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 24, fontWeight: 800, textDecoration: "none", display: "inline-block", marginTop: 4 }}>
+                  {jobs[detailIdx].contactPhone}
+                  <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 2 }}>📞 タップで発信</div>
+                </a>
+              ) : (
+                <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>未入力</div>
+              )}
+            </div>
+
+            <div style={{ marginTop: 18 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>住所</div>
+              {jobs[detailIdx].siteAddress ? (
+                <a
+                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(jobs[detailIdx].siteAddress)}`}
+                  target="_blank" rel="noopener noreferrer"
+                  style={{ display: "block", color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6, whiteSpace: "pre-wrap", textDecoration: "underline", textDecorationColor: "#5AC878" }}
+                >
+                  {jobs[detailIdx].siteAddress}
+                  <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 4, textDecoration: "none" }}>📍 タップでGoogleマップを開く</div>
+                </a>
+              ) : (
+                <div style={{ color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6 }}>未入力</div>
+              )}
+            </div>
+
+            <div style={{ marginTop: 18 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>内容メモ</div>
+              <div style={{ color: "#fff", fontSize: 17, marginTop: 4, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{jobs[detailIdx].memo || "未入力"}</div>
+            </div>
+
+            <button
+              onClick={() => { const i = detailIdx; setDetailIdx(null); onOpenEdit(i); }}
+              style={{ marginTop: 26, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 12, padding: "14px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: "pointer" }}
+            >
+              この仕事を編集する
+            </button>
+          </div>
+        </div>
       )}
 
       {confirmRemoveCombo !== null && (
@@ -1298,6 +1371,8 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
+  const [contactName, setContactName] = useState(job.contactName || "");
+  const [contactPhone, setContactPhone] = useState(job.contactPhone || "");
   const [personName, setPersonName] = useState(job.personName || (namePresets.length > 0 ? namePresets[0] : ""));
   const [ninku, setNinku] = useState(job.ninku || 0);
   const [overtimeMode, setOvertimeMode] = useState(job.overtimeMode || "time");
@@ -1496,7 +1571,7 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
     taxEnabled: p.taxEnabled, taxRate: Number(p.taxRateStr || 0),
   });
   const buildJob = () => ({
-    company, site, siteAddress, personName, ninku: Number(ninku), overtimeMode, overtimeMin, overtimeRatePerHour, overtimeAmount,
+    company, site, siteAddress, contactName, contactPhone, personName, ninku: Number(ninku), overtimeMode, overtimeMin, overtimeRatePerHour, overtimeAmount,
     expenses, transports, highways, extraPeople: extraPeople.map(buildStoredPerson), memo,
     taxEnabled, taxRate: Number(taxRateStr || 0),
   });
@@ -1686,6 +1761,13 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <ManualInput placeholder="例: 〇〇マンション新築工事" value={site} onChange={setSite} />
           <div style={{ marginTop: 8 }}>
             <ManualInput placeholder="現場の住所（任意）" value={siteAddress} onChange={setSiteAddress} />
+          </div>
+        </Section>
+
+        <Section label="担当者（任意）">
+          <ManualInput placeholder="担当者の名前" value={contactName} onChange={setContactName} />
+          <div style={{ marginTop: 8 }}>
+            <ManualInput placeholder="担当者の電話番号（例: 090-1234-5678）" value={contactPhone} onChange={setContactPhone} />
           </div>
         </Section>
 
