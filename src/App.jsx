@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { jsPDF } from "jspdf";
 import { Plus, ChevronLeft, ChevronRight, ChevronDown, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
-import { supabase, ADMIN_USER_ID, ADMIN_EMAIL } from "./supabaseClient";
+import { supabase, ADMIN_USER_ID } from "./supabaseClient";
 import AdminPanel from "./AdminPanel";
 
 const yen = (n) => `¥${Number(n || 0).toLocaleString()}`;
@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.12"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.13"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -3592,60 +3592,16 @@ function LoginScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [signedUp, setSignedUp] = useState(false);
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState("");
-  const [otpEmail, setOtpEmail] = useState("");
-
-  const isAdminEmail = (v) => v.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
-
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!email) return;
-    const normalized = email.trim().toLowerCase();
-
-    if (isAdminEmail(normalized)) {
-      // 管理者はパスワードを使わず、メールに届く確認コードでログインする
-      setLoading(true);
-      setError("");
-      const { error } = await supabase.auth.signInWithOtp({ email: normalized, options: { shouldCreateUser: false } });
-      setLoading(false);
-      if (error) {
-        setError("コードの送信に失敗しました：" + error.message);
-        return;
-      }
-      setOtpEmail(normalized);
-      setOtpSent(true);
-      return;
-    }
-
-    if (!password) return;
+    if (!email || !password) return;
     setLoading(true);
     setError("");
-    const { error } = await supabase.auth.signInWithPassword({ email: normalized, password });
+    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
     setLoading(false);
     if (error) {
       setError("メールアドレスかパスワードが間違っています。");
     }
-  };
-
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-    if (!otpCode) return;
-    setLoading(true);
-    setError("");
-    const { error } = await supabase.auth.verifyOtp({ email: otpEmail, token: otpCode.trim(), type: "email" });
-    setLoading(false);
-    if (error) {
-      setError("コードが正しくないか、期限切れです。");
-    }
-  };
-
-  const resendOtp = async () => {
-    setLoading(true);
-    setError("");
-    const { error } = await supabase.auth.signInWithOtp({ email: otpEmail, options: { shouldCreateUser: false } });
-    setLoading(false);
-    if (error) setError("コードの再送に失敗しました。");
   };
 
   const handleSignup = async (e) => {
@@ -3684,45 +3640,6 @@ function LoginScreen() {
           <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7 }}>
             発行元での確認が済み次第、ご利用いただけるようになります。今しばらくお待ちください。
           </div>
-        </div>
-      </FullScreenCenter>
-    );
-  }
-
-  if (otpSent) {
-    return (
-      <FullScreenCenter>
-        <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 10px", textAlign: "center" }}>現場帳</h1>
-        <div style={{ color: "#8A8F9C", fontSize: 13, textAlign: "center", marginBottom: 20, lineHeight: 1.7 }}>
-          {otpEmail} 宛に確認コードを送信しました。<br />届いた6桁のコードを入力してください。
-        </div>
-        <form onSubmit={handleVerifyOtp} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <input
-            type="text" inputMode="numeric" autoComplete="one-time-code" placeholder="確認コード（6桁）" value={otpCode}
-            onChange={(e) => setOtpCode(e.target.value)}
-            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px", textAlign: "center", letterSpacing: 4, fontSize: 18 }}
-          />
-          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
-          <button
-            type="submit" disabled={loading}
-            style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
-          >
-            {loading ? "確認中…" : "ログイン"}
-          </button>
-        </form>
-        <div style={{ display: "flex", justifyContent: "space-between", marginTop: 18 }}>
-          <button
-            onClick={resendOtp} disabled={loading}
-            style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}
-          >
-            コードを再送する
-          </button>
-          <button
-            onClick={() => { setOtpSent(false); setOtpCode(""); setError(""); }}
-            style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}
-          >
-            戻る
-          </button>
         </div>
       </FullScreenCenter>
     );
