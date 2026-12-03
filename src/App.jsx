@@ -11,7 +11,7 @@ const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.18"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
+const APP_VERSION = "Ver 3.20"; // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
 const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
@@ -544,6 +544,7 @@ function InvoiceApp({ onLogout, onBackToAdmin }) {
       <DayJobsView
         dateKey={selectedDate}
         initialDetailIdx={jumpDetailIdx}
+        onBackToCalendar={() => setView("calendar")}
         jobs={entries[selectedDate] || []}
         comboPresets={comboPresets}
         sitePresets={sitePresets}
@@ -870,7 +871,7 @@ function SaveIndicator({ status, error }) {
 const iconBtnStyle = { background: "transparent", border: "none", padding: 6, cursor: "pointer", display: "flex" };
 
 // ------------------- その日の仕事一覧画面 -------------------
-function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, setSitePresets }) {
+function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePresets, companies, ninkuPresets, onBack, onBackToCalendar, onAddQuick, onCreateCombo, onOpenNew, onOpenEdit, onRemove, onRemoveCombo, onSetSite, onUpdateExpenses, setSitePresets }) {
   const [y, m, d] = dateKey.split("-").map(Number);
   const total = dayTotal(jobs);
   const [editingCombos, setEditingCombos] = useState(false);
@@ -883,6 +884,11 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
   const [showQuickAdd, setShowQuickAdd] = useState(false); // 「ワンタップで追加」の中身を開いてるかどうか
   const [showCreateCombo, setShowCreateCombo] = useState(false);
   const [detailIdx, setDetailIdx] = useState(initialDetailIdx ?? null); // 詳細を大きく表示中の仕事のインデックス
+  // 詳細を閉じたら、ホーム(カレンダー)画面に戻る
+  const closeDetail = () => {
+    setDetailIdx(null);
+    if (onBackToCalendar) onBackToCalendar();
+  };
   const [newComboCompany, setNewComboCompany] = useState("");
   const [newComboSite, setNewComboSite] = useState("");
   const [newComboNinku, setNewComboNinku] = useState(0);
@@ -1023,7 +1029,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             {jobs.map((j, idx) => (
               <div key={idx} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <div onClick={() => setDetailIdx(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0, minWidth: 0 }}>
+                  <div onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0, minWidth: 0 }}>
                     <div style={{ color: "#fff", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
                       {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
                       {j.extraPeople && j.extraPeople.length > 0 && (
@@ -1095,9 +1101,9 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
       )}
 
       {detailIdx !== null && jobs[detailIdx] && (
-        <div onClick={() => setDetailIdx(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 60, overflowY: "auto", padding: "24px 14px" }}>
+        <div onClick={closeDetail} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 60, overflowY: "auto", padding: "24px 14px" }}>
           <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520, margin: "0 auto", background: "#242832", borderRadius: 18, padding: "22px 20px 30px", border: "1px solid #F5A623", position: "relative" }}>
-            <button onClick={() => setDetailIdx(null)} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}>
+            <button onClick={closeDetail} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}>
               <X size={24} color="#8A8F9C" />
             </button>
             <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
@@ -1547,28 +1553,6 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
   const expensesTaxYen = taxEnabled ? Math.round(expensesSum * (Number(taxRateStr || 0) / 100)) : 0;
   const total = Number(ninku || 0) + overtimeAmount + expensesSum + transportsSum + highwaysSum + ninkuTaxYen + overtimeTaxYen + expensesTaxYen;
   const [y, m, d] = dateKey.split("-").map(Number);
-  const thisMonthKey = `${y}-${pad(m)}`;
-
-  // ---- この月に実際に使った会社・現場名だけを最初に表示する(多くなりすぎ防止) ----
-  const [showAllCompanies, setShowAllCompanies] = useState(false);
-  const [showAllSites, setShowAllSites] = useState(false);
-  const monthCompanies = useMemo(() => {
-    const set = new Set();
-    Object.entries(entries || {}).forEach(([k, jobs]) => {
-      if (k.startsWith(thisMonthKey)) (jobs || []).forEach((j) => { if (j.company) set.add(j.company); });
-    });
-    return companies.filter((c) => set.has(c));
-  }, [entries, thisMonthKey, companies]);
-  const monthSites = useMemo(() => {
-    const set = new Set();
-    Object.entries(entries || {}).forEach(([k, jobs]) => {
-      if (k.startsWith(thisMonthKey)) (jobs || []).forEach((j) => { if (j.site) set.add(j.site); });
-    });
-    return sitePresets.filter((s) => set.has(s));
-  }, [entries, thisMonthKey, sitePresets]);
-
-  const visibleCompanies = showAllCompanies || monthCompanies.length === 0 ? companies : monthCompanies;
-  const visibleSites = showAllSites || monthSites.length === 0 ? sitePresets : monthSites;
 
   // 現在の入力内容を正規化(比較用)。会社・現場名・人工・残業代・燃料費・高速代・諸経費の中身がすべて一致した時だけ「重複」とみなす
   const normalizeForCompare = (o) => JSON.stringify({
@@ -1707,14 +1691,15 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             {namePresets.length > 0 && <EditToggleButton editing={editingNames} onClick={() => setEditingNames((v) => !v)} />}
           </div>
-          <ChipRow>
-            {namePresets.map((n) => (
+          <RecentPresetChips
+            items={namePresets}
+            renderItem={(n) => (
               <ChipWithDelete key={n} editing={editingNames} onDelete={() => requestDelete("name", n, n)}>
                 <Chip active={personName === n} onClick={() => (editingNames ? null : setPersonName(n))}>{n}</Chip>
               </ChipWithDelete>
-            ))}
-            {!editingNames && <Chip onClick={() => setShowAddName(true)} isAdd><Plus size={14} /></Chip>}
-          </ChipRow>
+            )}
+            trailing={!editingNames && <Chip onClick={() => setShowAddName(true)} isAdd><Plus size={14} /></Chip>}
+          />
           {personName && !namePresets.includes(personName) && (
             <PresetPrompt label={`「${personName}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, personName])} />
           )}
@@ -1736,24 +1721,15 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingCompanies} onClick={() => setEditingCompanies((v) => !v)} />
           </div>
-          <ChipRow>
-            {visibleCompanies.map((c) => (
+          <RecentPresetChips
+            items={companies}
+            renderItem={(c) => (
               <ChipWithDelete key={c} editing={editingCompanies} onDelete={() => requestDelete("company", c, c)}>
                 <Chip active={company === c} onClick={() => (editingCompanies ? null : setCompany(c))}>{c}</Chip>
               </ChipWithDelete>
-            ))}
-            {!editingCompanies && <Chip onClick={() => setShowAddCompany(true)} isAdd><Plus size={14} /></Chip>}
-          </ChipRow>
-          {!showAllCompanies && monthCompanies.length > 0 && monthCompanies.length < companies.length && (
-            <button onClick={() => setShowAllCompanies(true)} style={moreToggleBtnStyle}>
-              <ChevronDown size={13} /> 他の月の会社も見る（あと{companies.length - monthCompanies.length}件）
-            </button>
-          )}
-          {showAllCompanies && monthCompanies.length > 0 && (
-            <button onClick={() => setShowAllCompanies(false)} style={moreToggleBtnStyle}>
-              今月の会社だけ表示する
-            </button>
-          )}
+            )}
+            trailing={!editingCompanies && <Chip onClick={() => setShowAddCompany(true)} isAdd><Plus size={14} /></Chip>}
+          />
           {company && !companies.includes(company) && <PresetPrompt label={`「${company}」をプリセットに追加する？`} onYes={registerCompanyPreset} />}
           <ManualInput placeholder="会社名を直接入力" value={company} onChange={setCompany} />
         </Section>
@@ -1762,24 +1738,15 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             {sitePresets.length > 0 && <EditToggleButton editing={editingSites} onClick={() => setEditingSites((v) => !v)} />}
           </div>
-          <ChipRow>
-            {visibleSites.map((s) => (
+          <RecentPresetChips
+            items={sitePresets}
+            renderItem={(s) => (
               <ChipWithDelete key={s} editing={editingSites} onDelete={() => requestDelete("site", s, s)}>
                 <Chip active={site === s} onClick={() => (editingSites ? null : setSite(s))}>{s}</Chip>
               </ChipWithDelete>
-            ))}
-            {!editingSites && <Chip onClick={() => setShowAddSite(true)} isAdd><Plus size={14} /></Chip>}
-          </ChipRow>
-          {!showAllSites && monthSites.length > 0 && monthSites.length < sitePresets.length && (
-            <button onClick={() => setShowAllSites(true)} style={moreToggleBtnStyle}>
-              <ChevronDown size={13} /> 他の月の現場も見る（あと{sitePresets.length - monthSites.length}件）
-            </button>
-          )}
-          {showAllSites && monthSites.length > 0 && (
-            <button onClick={() => setShowAllSites(false)} style={moreToggleBtnStyle}>
-              今月の現場だけ表示する
-            </button>
-          )}
+            )}
+            trailing={!editingSites && <Chip onClick={() => setShowAddSite(true)} isAdd><Plus size={14} /></Chip>}
+          />
           {site && !sitePresets.includes(site) && <PresetPrompt label={`「${site}」をプリセットに追加する？`} onYes={registerSitePreset} />}
           <ManualInput placeholder="例: 〇〇マンション新築工事" value={site} onChange={setSite} />
           <div style={{ marginTop: 8 }}>
@@ -1792,8 +1759,9 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
             {(contactPresets || []).length > 0 && <EditToggleButton editing={editingContacts} onClick={() => setEditingContacts((v) => !v)} />}
           </div>
           {(contactPresets || []).length > 0 && (
-            <ChipRow>
-              {contactPresets.map((c) => (
+            <RecentPresetChips
+              items={contactPresets}
+              renderItem={(c) => (
                 <ChipWithDelete
                   key={c.name + "|" + c.phone}
                   editing={editingContacts}
@@ -1806,8 +1774,8 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
                     {c.name}{c.phone ? `　${c.phone}` : ""}
                   </Chip>
                 </ChipWithDelete>
-              ))}
-            </ChipRow>
+              )}
+            />
           )}
           <ManualInput placeholder="担当者の名前" value={contactName} onChange={setContactName} />
           <div style={{ marginTop: 8 }}>
@@ -1825,14 +1793,15 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingNinku} onClick={() => setEditingNinku((v) => !v)} />
           </div>
-          <ChipRow>
-            {ninkuPresets.map((v) => (
+          <RecentPresetChips
+            items={ninkuPresets}
+            renderItem={(v) => (
               <ChipWithDelete key={v} editing={editingNinku} onDelete={() => requestDelete("ninku", v, yen(v))}>
                 <Chip active={Number(ninku) === v} onClick={() => (editingNinku ? null : setNinku(v))}>{yen(v)}</Chip>
               </ChipWithDelete>
-            ))}
-            {!editingNinku && <Chip onClick={() => setShowAddNinku(true)} isAdd><Plus size={14} /></Chip>}
-          </ChipRow>
+            )}
+            trailing={!editingNinku && <Chip onClick={() => setShowAddNinku(true)} isAdd><Plus size={14} /></Chip>}
+          />
           {ninku && !ninkuPresets.includes(Number(ninku)) && <PresetPrompt label={`「${yen(ninku)}」をプリセットに追加する？`} onYes={registerNinkuPreset} />}
           <ManualInput placeholder="金額を直接入力" value={ninku === 0 ? "" : String(ninku)} onChange={(v) => setNinku(v.replace(/[^0-9]/g, ""))} numeric />
           {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 税金 {yen(ninkuTaxYen)}</div>}
@@ -1849,14 +1818,15 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
                 <span style={{ color: "#8A8F9C", fontSize: 11 }}>時給プリセット</span>
                 {overtimeRatePresets.length > 0 && <EditToggleButton editing={editingOvertimeRate} onClick={() => setEditingOvertimeRate((v) => !v)} />}
               </div>
-              <ChipRow>
-                {overtimeRatePresets.map((v) => (
+              <RecentPresetChips
+                items={overtimeRatePresets}
+                renderItem={(v) => (
                   <ChipWithDelete key={v} editing={editingOvertimeRate} onDelete={() => requestDelete("overtimeRate", v, `${v}円`)}>
                     <Chip active={Number(overtimeRateStr) === v} onClick={() => (editingOvertimeRate ? null : setOvertimeRateStr(String(v)))}>{v}円</Chip>
                   </ChipWithDelete>
-                ))}
-                {!editingOvertimeRate && <Chip onClick={() => setShowAddOvertimeRate(true)} isAdd><Plus size={14} /></Chip>}
-              </ChipRow>
+                )}
+                trailing={!editingOvertimeRate && <Chip onClick={() => setShowAddOvertimeRate(true)} isAdd><Plus size={14} /></Chip>}
+              />
             </div>
           )}
           {overtimeMode === "time" ? (
@@ -1880,16 +1850,17 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
             <div style={{ color: "#8A8F9C", fontSize: 11 }}>ルートを選ぶ（距離も一緒に入ります）</div>
             {routes.length > 0 && <EditToggleButton editing={editingRoutes} onClick={() => setEditingRoutes((v) => !v)} />}
           </div>
-          <ChipRow>
-            {routes.filter((r) => r.label).map((r) => (
+          <RecentPresetChips
+            items={routes.filter((r) => r.label)}
+            renderItem={(r) => (
               <ChipWithDelete key={r.id} editing={editingRoutes} onDelete={() => requestDelete("route", r.id, r.label)}>
                 <Chip onClick={() => (editingRoutes ? null : addTransport(r.label, r.km))}>
                   {r.label}{r.km ? `（${r.km}km）` : ""}
                 </Chip>
               </ChipWithDelete>
-            ))}
-            {!editingRoutes && <Chip onClick={() => setShowAddRoute(true)} isAdd><Plus size={14} /> ルートを登録</Chip>}
-          </ChipRow>
+            )}
+            trailing={!editingRoutes && <Chip onClick={() => setShowAddRoute(true)} isAdd><Plus size={14} /> ルートを登録</Chip>}
+          />
 
           {transports.length > 0 && (
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1943,16 +1914,17 @@ function JobDetail({ dateKey, job, onSave, onBack, companies, setCompanies, site
             <div style={{ color: "#8A8F9C", fontSize: 11 }}>プリセットを選ぶ（金額も一緒に入ります）</div>
             {highwayPresets.length > 0 && <EditToggleButton editing={editingHighwayPresets} onClick={() => setEditingHighwayPresets((v) => !v)} />}
           </div>
-          <ChipRow>
-            {highwayPresets.map((h) => (
+          <RecentPresetChips
+            items={highwayPresets}
+            renderItem={(h) => (
               <ChipWithDelete key={h.id} editing={editingHighwayPresets} onDelete={() => requestDelete("highwayPreset", h.id, `${h.fromIC}IC〜${h.toIC}IC`)}>
                 <Chip onClick={() => (editingHighwayPresets ? null : addHighway(h.fromIC, h.toIC, h.amount))}>
                   {h.fromIC}IC〜{h.toIC}IC{h.amount ? `（${yen(h.amount)}）` : ""}
                 </Chip>
               </ChipWithDelete>
-            ))}
-            {!editingHighwayPresets && <Chip onClick={() => setShowAddHighwayPreset(true)} isAdd><Plus size={14} /> プリセットを登録</Chip>}
-          </ChipRow>
+            )}
+            trailing={!editingHighwayPresets && <Chip onClick={() => setShowAddHighwayPreset(true)} isAdd><Plus size={14} /> プリセットを登録</Chip>}
+          />
 
           {highways.length > 0 && (
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
@@ -3713,6 +3685,33 @@ function Modal({ children, onClose }) {
 
 const inputStyle = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 8, padding: "9px 10px", color: "#fff", fontSize: 16, outline: "none" };
 const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "#8A8F9C", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
+
+// プリセットは「新しい順に直近5件」だけ表示し、残りは「他N件を表示」で開閉できるようにする
+const PRESET_RECENT_LIMIT = 5;
+function RecentPresetChips({ items, renderItem, trailing }) {
+  const [expanded, setExpanded] = useState(false);
+  const newestFirst = [...items].reverse();
+  const hiddenCount = Math.max(0, newestFirst.length - PRESET_RECENT_LIMIT);
+  const shown = expanded ? newestFirst : newestFirst.slice(0, PRESET_RECENT_LIMIT);
+  return (
+    <>
+      <ChipRow>
+        {shown.map(renderItem)}
+        {trailing}
+      </ChipRow>
+      {hiddenCount > 0 && !expanded && (
+        <button onClick={() => setExpanded(true)} style={moreToggleBtnStyle}>
+          <ChevronDown size={13} /> 他{hiddenCount}件を表示
+        </button>
+      )}
+      {hiddenCount > 0 && expanded && (
+        <button onClick={() => setExpanded(false)} style={moreToggleBtnStyle}>
+          直近{PRESET_RECENT_LIMIT}件だけ表示する
+        </button>
+      )}
+    </>
+  );
+}
 const modalBtnStyle = { marginTop: 12, width: "100%", background: "#F5A623", border: "none", borderRadius: 10, padding: "11px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" };
 
 function FullScreenCenter({ children }) {
