@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { supabase, supabaseAux, ADMIN_USER_ID } from "./supabaseClient";
-import { LogOut, Plus, X } from "lucide-react";
+import { LogOut, Plus, X, Calendar } from "lucide-react";
 
 function addMonths(dateStr, n) {
   const d = dateStr ? new Date(dateStr) : new Date();
@@ -13,7 +13,7 @@ function todayStr() {
 
 const fieldStyle = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 8, padding: "11px 12px", color: "#fff", fontSize: 15, outline: "none", boxSizing: "border-box", width: "100%" };
 
-export default function AdminPanel({ onLogout }) {
+export default function AdminPanel({ onLogout, onOpenCalendar }) {
   const [companies, setCompanies] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -56,10 +56,19 @@ export default function AdminPanel({ onLogout }) {
 
         <button
           onClick={() => setShowForm(true)}
-          style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 12, padding: "12px 0", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer", marginBottom: 20 }}
+          style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 12, padding: "12px 0", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer", marginBottom: 10 }}
         >
           <Plus size={16} /> 新しい会社を登録する
         </button>
+
+        {onOpenCalendar && (
+          <button
+            onClick={onOpenCalendar}
+            style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "11px 0", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", marginBottom: 20 }}
+          >
+            <Calendar size={14} /> 自分のカレンダー画面を見る
+          </button>
+        )}
 
         {loading && <div style={{ color: "#8A8F9C", fontSize: 13 }}>読み込み中…</div>}
 
