@@ -1,27 +1,38 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { jsPDF } from "jspdf";
-import { Plus, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut } from "lucide-react";
+import { Plus, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, X, Check, FileText, Pencil, Loader2, Trash2, Zap, Search, Settings, LogOut, Eye, EyeOff, CalendarPlus, WifiOff } from "lucide-react";
 import { supabase, ADMIN_USER_ID } from "./supabaseClient";
 import AdminPanel from "./AdminPanel";
 
-const yen = (n) => `¥${Number(n || 0).toLocaleString()}`;
+const yen = (n) => `¥${Math.round(Number(n || 0)).toLocaleString()}`;
 const pad = (n) => String(n).padStart(2, "0");
 const keyOf = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
 const monthKey = (y, m) => `${y}-${pad(m)}`;
 const todayObj = new Date();
+// カレンダーのマス用の短い金額表示(25000 → 2.5万、87100 → 8.7万、1234567 → 123万)
+const shortYen = (n) => {
+  const v = Math.round(Number(n || 0));
+  if (v >= 1000000) return `${Math.round(v / 10000)}万`;
+  if (v >= 10000) return `${(Math.round(v / 1000) / 10).toString()}万`;
+  return v.toLocaleString();
+};
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.31";
+const APP_VERSION = "Ver 3.32";
 
 // キーの順番が違っても同じ内容として比べるための文字列化(クラウドのjsonbは順番を保たないため)
 const canonStr = (v) => JSON.stringify(v, (k, val) => (val && typeof val === "object" && !Array.isArray(val) ? Object.keys(val).sort().reduce((o, key) => { o[key] = val[key]; return o; }, {}) : val)); // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
 
 // ------------------- PDFを直接組み立てる仕組み(jsPDF)。ブラウザの印刷機能に頼らず、改ページを自分で完全に制御する -------------------
-const JP_FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
+// PDF用の日本語フォント。アプリと一緒に置いてあるもの(電波がなくても使える)を優先し、無ければネットから取る
+const JP_FONT_URL = "/MPLUS1p-Regular.ttf";
+const JP_FONT_FALLBACK_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/mplus1p/MPLUS1p-Regular.ttf";
 let _jpFontBase64Cache = null;
 async function loadJapaneseFontBase64() {
   if (_jpFontBase64Cache) return _jpFontBase64Cache;
-  const res = await fetch(JP_FONT_URL);
+  let res = null;
+  try { res = await fetch(JP_FONT_URL); } catch (e) { res = null; }
+  if (!res || !res.ok || !(res.headers.get("content-type") || "").match(/font|octet|ttf/)) res = await fetch(JP_FONT_FALLBACK_URL);
   const buf = await res.arrayBuffer();
   const bytes = new Uint8Array(buf);
   let binary = "";
@@ -39,7 +50,28 @@ const PDF_MARGIN = 12;
 const PDF_CONTENT_W = PDF_PAGE_W - PDF_MARGIN * 2;
 const PDF_CONTENT_BOTTOM = PDF_PAGE_H - PDF_MARGIN;
 
-async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNumber, clientName, issueDate, bankInfo, note, displayTotal, pdfLayout }) {
+// 請求書の「内訳」に並べる行 [ラベル, 金額, 太字]
+function invoiceSummaryLines(rows, summary) {
+  const sum = (k) => rows.reduce((s, r) => s + Number(r[k] || 0), 0);
+  const lines = [
+    ["人工", sum("ninku")],
+    ["残業代", sum("overtime")],
+    ["燃料費", sum("transport")],
+    ["高速代", sum("highway")],
+    ["諸経費", sum("miscExpense")],
+  ].filter(([, v]) => v > 0);
+  lines.push(["小計（税抜）", summary.subtotal, true]);
+  summary.rates.forEach((x) => {
+    lines.push([`${x.rate}%対象（税抜）`, x.base]);
+    lines.push([`消費税（${x.rate}%）`, x.tax]);
+  });
+  if (summary.rates.length > 0 && summary.nonTaxable > 0) lines.push(["消費税の対象外（立替の交通費など）", summary.nonTaxable]);
+  lines.push(["ご請求額（税込）", summary.total, true]);
+  return lines;
+}
+
+async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNumber, clientName, issueDate, bankInfo, note, summary, periodText, pdfLayout }) {
+  const displayTotal = summary.total;
   const fontBase64 = await loadJapaneseFontBase64();
   const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
   doc.addFileToVFS("MPLUS1p-Regular.ttf", fontBase64);
@@ -47,14 +79,7 @@ async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNu
   doc.addFont("MPLUS1p-Regular.ttf", "jp", "bold"); // 太字も同じフォントを割り当てる(登録しないと日本語非対応フォントに置き換わって文字化けする)
   doc.setFont("jp");
 
-  const summaryItems = [
-    ["人工合計一式", editableRows.reduce((s, r) => s + Number(r.ninku || 0), 0)],
-    ["残業代合計一式", editableRows.reduce((s, r) => s + Number(r.overtime || 0), 0)],
-    ["燃料費合計一式", editableRows.reduce((s, r) => s + Number(r.transport || 0), 0)],
-    ["高速代合計一式", editableRows.reduce((s, r) => s + Number(r.highway || 0), 0)],
-    ["諸経費合計一式", editableRows.reduce((s, r) => s + Number(r.miscExpense || 0), 0)],
-    ["税金合計一式", editableRows.reduce((s, r) => s + Number(r.tax || 0), 0)],
-  ];
+  const summaryItems = invoiceSummaryLines(editableRows, summary);
 
   // ---- 1ページ目: ヘッダー・請求額・内訳 ----
   let y = PDF_MARGIN;
@@ -75,7 +100,7 @@ async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNu
   if (invoiceNumber) {
     doc.setFontSize(8);
     doc.setTextColor(120);
-    doc.text(invoiceNumber, PDF_PAGE_W - PDF_MARGIN, y + 8, { align: "right" });
+    doc.text(`登録番号：${invoiceNumber}`, PDF_PAGE_W - PDF_MARGIN, y + 8, { align: "right" });
     doc.setTextColor(0);
   }
   y += 18;
@@ -84,7 +109,7 @@ async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNu
   doc.setFillColor(245, 245, 245);
   doc.rect(PDF_MARGIN, y, PDF_CONTENT_W, 12, "FD");
   doc.setFontSize(10);
-  doc.text(`${year}年${month}月分 ご請求額`, PDF_MARGIN + 4, y + 8);
+  doc.text(`${periodText} ご請求額（税込）`, PDF_MARGIN + 4, y + 8);
   doc.setFontSize(15);
   doc.text(yen(displayTotal), PDF_PAGE_W - PDF_MARGIN - 4, y + 8.5, { align: "right" });
   y += 20;
@@ -93,12 +118,12 @@ async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNu
   doc.rect(PDF_MARGIN, y, PDF_CONTENT_W, 8 + summaryItems.length * 7);
   doc.setFontSize(9);
   doc.setTextColor(90);
-  doc.text("内訳（合計）", PDF_MARGIN + 4, y + 6);
+  doc.text("内訳", PDF_MARGIN + 4, y + 6);
   doc.setTextColor(0);
   let sy = y + 6;
-  summaryItems.forEach(([label, sum], i) => {
+  summaryItems.forEach(([label, sum, strong], i) => {
     sy += 7;
-    doc.setFontSize(9);
+    doc.setFontSize(strong ? 10 : 9);
     doc.text(label, PDF_MARGIN + 4, sy);
     doc.text(yen(sum), PDF_PAGE_W - PDF_MARGIN - 4, sy, { align: "right" });
     if (i < summaryItems.length - 1) {
@@ -133,7 +158,7 @@ async function generateInvoicePdf({ year, month, editableRows, issuer, invoiceNu
   if (pdfLayout === "landscape") {
     drawPdfLandscapeTable(doc, editableRows);
   } else {
-    drawPdfPortraitTable(doc, editableRows, displayTotal);
+    drawPdfPortraitTable(doc, editableRows, summary.subtotal);
   }
 
   // ---- 全ページにフッター(ページ番号)をつける ----
@@ -161,8 +186,7 @@ function drawPdfPortraitTable(doc, rows, displayTotal) {
     { key: "transport", label: "燃料費", w: 23, num: true, breakdown: "transports" },
     { key: "highway", label: "高速代", w: 23, num: true, breakdown: "highways" },
     { key: "miscExpense", label: "諸経費", w: 23, num: true, breakdown: "expenses" },
-    { key: "tax", label: "税金", w: 19, num: true },
-    { key: "total", label: "金額", w: 23, num: true, bold: true },
+    { key: "total", label: "金額（税抜）", w: 25, num: true, bold: true },
   ];
   const scale = PDF_CONTENT_W / cols.reduce((s, c) => s + c.w, 0);
   cols.forEach((c) => (c.w = c.w * scale));
@@ -189,9 +213,9 @@ function drawPdfPortraitTable(doc, rows, displayTotal) {
     const list = r[key];
     if (!list || list.length === 0) return [];
     return list.map((item) => {
-      if (key === "transports") return `${item.memo || "移動"}：${yen(transportItemTotal(item))}`;
-      if (key === "highways") return `${item.fromIC ? `${item.fromIC}IC〜${item.toIC}IC` : "高速代"}：${yen(highwayItemTotal(item))}`;
-      return `${item.label}：${yen(item.amount)}`;
+      if (key === "transports") return `${item.memo || "移動"} ${yen(transportItemTotal(item))}`;
+      if (key === "highways") return `${item.fromIC ? `${item.fromIC}IC〜${item.toIC}IC` : "高速代"} ${yen(highwayItemTotal(item))}`;
+      return `${item.label} ${yen(item.amount)}`;
     });
   };
 
@@ -246,7 +270,7 @@ function drawPdfPortraitTable(doc, rows, displayTotal) {
   doc.setDrawColor(200);
   doc.rect(PDF_MARGIN, y, PDF_CONTENT_W, 8, "FD");
   doc.setFontSize(10);
-  doc.text(`合計　${yen(displayTotal)}`, PDF_PAGE_W - PDF_MARGIN - 3, y + 5.5, { align: "right" });
+  doc.text(`明細合計（税抜）　${yen(displayTotal)}`, PDF_PAGE_W - PDF_MARGIN - 3, y + 5.5, { align: "right" });
 }
 
 // 横表示(日付が横に並ぶ)のPDFページを描く
@@ -261,8 +285,7 @@ function drawPdfLandscapeTable(doc, rows) {
     { key: "transport", label: "燃料費", num: true, breakdown: "transports" },
     { key: "highway", label: "高速代", num: true, breakdown: "highways" },
     { key: "miscExpense", label: "諸経費", num: true, breakdown: "expenses" },
-    { key: "tax", label: "税金", num: true },
-    { key: "total", label: "金額", num: true, bold: true },
+    { key: "total", label: "金額（税抜）", num: true, bold: true },
   ];
   const CHUNK_SIZE = 5;
   const labelW = 26;
@@ -272,9 +295,9 @@ function drawPdfLandscapeTable(doc, rows) {
     const list = r[key];
     if (!list || list.length === 0) return [];
     return list.map((item) => {
-      if (key === "transports") return `${item.memo || "移動"}：${yen(transportItemTotal(item))}`;
-      if (key === "highways") return `${item.fromIC ? `${item.fromIC}IC〜${item.toIC}IC` : "高速代"}：${yen(highwayItemTotal(item))}`;
-      return `${item.label}：${yen(item.amount)}`;
+      if (key === "transports") return `${item.memo || "移動"} ${yen(transportItemTotal(item))}`;
+      if (key === "highways") return `${item.fromIC ? `${item.fromIC}IC〜${item.toIC}IC` : "高速代"} ${yen(highwayItemTotal(item))}`;
+      return `${item.label} ${yen(item.amount)}`;
     });
   };
 
@@ -362,16 +385,105 @@ const transportsTotal = (transports) => (transports || []).reduce((s, t) => s + 
 const highwayItemTotal = (h) => Math.round(Number(h.amount || 0) * (h.roundTrip ? 2 : 1));
 // 高速代リストの合計金額
 const highwaysTotal = (highways) => (highways || []).reduce((s, h) => s + highwayItemTotal(h), 0);
-// 税金の金額計算(人工・残業代・諸経費それぞれで使う)
-const ninkuTaxAmount = (p) => (p.taxEnabled ? Math.round((p.ninku || 0) * (Number(p.taxRate || 0) / 100)) : 0);
-const overtimeTaxAmount = (p) => (p.taxEnabled ? Math.round((p.overtimeAmount || 0) * (Number(p.taxRate || 0) / 100)) : 0);
-const expensesTaxAmount = (p) => (p.taxEnabled ? Math.round(expensesTotal(p.expenses) * (Number(p.taxRate || 0) / 100)) : 0);
-const totalTax = (p) => ninkuTaxAmount(p) + overtimeTaxAmount(p) + expensesTaxAmount(p);
-// 1件分の仕事の合計金額(本人分 + 追加の人数分をすべて含む)
-const personAmount = (p) => (p.ninku || 0) + (p.overtimeAmount || 0) + expensesTotal(p.expenses) + transportsTotal(p.transports) + highwaysTotal(p.highways) + totalTax(p);
+// ---------- 消費税 ----------
+// どの項目に消費税をかけるか(設定画面で変更できる)。交通費(燃料費・高速代)は実費の立替として「対象外」にするのが初期値
+const DEFAULT_TAX_CATS = { ninku: true, overtime: true, transport: false, highway: false, expense: true };
+let TAX_CATS = { ...DEFAULT_TAX_CATS }; // InvoiceAppが設定値で上書きする
+const TAX_CAT_LABELS = { ninku: "人工", overtime: "残業代", transport: "燃料費", highway: "高速代", expense: "諸経費" };
+const taxRateOf = (p) => (p && p.taxEnabled ? Number(p.taxRate || 0) : 0);
+// 1人分の各項目の金額(税抜)
+const personParts = (p) => ({
+  ninku: Number(p.ninku || 0),
+  overtime: Number(p.overtimeAmount || 0),
+  transport: transportsTotal(p.transports) + expensesTotal(splitLegacyTransportExpenses(p.expenses).transportLike),
+  highway: highwaysTotal(p.highways),
+  expense: expensesTotal(splitLegacyTransportExpenses(p.expenses).other),
+});
+const partsSum = (pt) => pt.ninku + pt.overtime + pt.transport + pt.highway + pt.expense;
+const taxablePartOf = (pt) => Object.keys(TAX_CAT_LABELS).reduce((s, k) => s + (TAX_CATS[k] ? pt[k] : 0), 0);
+// 1人分の消費税(目安表示用。請求書では税率ごとにまとめて1回だけ端数を切り捨てる)
+const totalTax = (p) => Math.floor(taxablePartOf(personParts(p)) * taxRateOf(p) / 100);
+const personAmount = (p) => partsSum(personParts(p)) + totalTax(p);
 const jobTotal = (j) => personAmount(j) + (j.extraPeople || []).reduce((s, p) => s + personAmount(p), 0);
 // その日全体(複数件)の合計金額
 const dayTotal = (jobs) => (jobs || []).reduce((s, j) => s + jobTotal(j), 0);
+// 項目単体にかかる消費税(入力画面の目安表示)
+const partTax = (amount, cat, rate) => (TAX_CATS[cat] && rate > 0 ? Math.floor(Number(amount || 0) * rate / 100) : null);
+
+// 請求書1枚分の集計(インボイス制度：税率ごとに区分した合計と、税率ごとに1回だけ端数処理した消費税)
+// rows: { ninku, overtime, transport, highway, miscExpense, taxRate }
+function calcInvoiceSummary(rows) {
+  const byRate = {};
+  let subtotal = 0;
+  let nonTaxable = 0;
+  rows.forEach((r) => {
+    const pt = { ninku: Number(r.ninku || 0), overtime: Number(r.overtime || 0), transport: Number(r.transport || 0), highway: Number(r.highway || 0), expense: Number(r.miscExpense || 0) };
+    const all = partsSum(pt);
+    const rate = Number(r.taxRate || 0);
+    const taxable = rate > 0 ? taxablePartOf(pt) : 0;
+    subtotal += all;
+    if (taxable > 0) byRate[rate] = (byRate[rate] || 0) + taxable;
+    nonTaxable += all - taxable;
+  });
+  const rates = Object.keys(byRate).map(Number).sort((a, b) => b - a).map((rate) => ({ rate, base: byRate[rate], tax: Math.floor(byRate[rate] * rate / 100) }));
+  const taxTotal = rates.reduce((s, x) => s + x.tax, 0);
+  return { subtotal, rates, nonTaxable, taxTotal, total: subtotal + taxTotal };
+}
+
+// ---------- 締め日と請求期間 ----------
+const lastDayOf = (y, m) => new Date(y, m, 0).getDate();
+const closingNum = (closingDay) => (!closingDay || closingDay === "末日" ? 99 : Number(String(closingDay).replace(/[^0-9]/g, "")) || 99);
+// 「y年m月分」の請求期間(締め日が20日なら 前月21日〜当月20日)
+function invoicePeriod(y, m, closingDay) {
+  const n = closingNum(closingDay);
+  const endDay = Math.min(n, lastDayOf(y, m));
+  if (n >= lastDayOf(y, m) || n >= 31) {
+    return { start: keyOf(y, m, 1), end: keyOf(y, m, lastDayOf(y, m)), label: `${m}月1日〜${m}月${lastDayOf(y, m)}日`, isMonth: true };
+  }
+  const py = m === 1 ? y - 1 : y;
+  const pm = m === 1 ? 12 : m - 1;
+  const pEnd = Math.min(n, lastDayOf(py, pm));
+  const start = pEnd + 1 > lastDayOf(py, pm) ? keyOf(y, m, 1) : keyOf(py, pm, pEnd + 1);
+  const [, sm, sd] = start.split("-").map(Number);
+  return { start, end: keyOf(y, m, endDay), label: `${sm}月${sd}日〜${m}月${endDay}日`, isMonth: false };
+}
+const inPeriod = (k, per) => k >= per.start && k <= per.end;
+const dateLabelOf = (k) => { const [, mm, dd] = k.split("-").map(Number); return `${mm}月${dd}日`; };
+
+// 請求書用：1行=1人分のデータ
+function buildPersonRows(entries, per) {
+  const out = [];
+  Object.entries(entries)
+    .filter(([k]) => inPeriod(k, per))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .forEach(([k, jobs]) => {
+      (jobs || []).forEach((j) => {
+        const day = Number(k.split("-")[2]);
+        const base = { date: k, day, company: j.company || "（会社未設定）", site: j.site || "", siteAddress: j.siteAddress || "" };
+        [{ ...j, name: j.personName || "" }, ...(j.extraPeople || [])].forEach((p) => {
+          const split = splitLegacyTransportExpenses(p.expenses);
+          const pt = personParts(p);
+          out.push({
+            ...base, name: p.name || "",
+            ninku: pt.ninku, overtime: pt.overtime,
+            transport: pt.transport,
+            transports: [...(p.transports || []), ...split.transportLike.map((e) => ({ id: e.id, memo: e.label, km: "", ratePerKm: "", __legacyAmount: e.amount }))],
+            highway: pt.highway, highways: p.highways || [],
+            miscExpense: pt.expense, expenses: split.other,
+            taxRate: taxRateOf(p),
+            total: partsSum(pt),
+          });
+        });
+      });
+    });
+  return out;
+}
+// 会社ごとの請求額(インボイスの計算方法で)
+function companyTotals(personRows) {
+  const map = {};
+  personRows.forEach((r) => { (map[r.company] = map[r.company] || []).push(r); });
+  return Object.entries(map).map(([c, rs]) => [c, calcInvoiceSummary(rs)]);
+}
 
 // 諸経費のよく使う項目名プリセット
 const EXPENSE_LABEL_PRESETS = ["宿泊費"];
@@ -396,7 +508,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [jumpDetailIdx, setJumpDetailIdx] = useState(null); // ホームの仕事行からそのまま詳細を開く時の仕事番号
 
   const [entries, setEntries] = useState({}); // { "2026-08-07": [job, job, ...] }
-  const [companies, setCompanies] = useState(["A社", "B社"]);
+  const [companies, setCompanies] = useState([]);
   const [sitePresets, setSitePresets] = useState([]); // 現場名プリセット
   const [contactPresets, setContactPresets] = useState([]); // 担当者(名前+電話番号)のセットプリセット(旧・未使用)
   const [relations, setRelations] = useState({ companies: [], persons: [] }); // 関係先ノート(会社枠・個人枠)
@@ -412,8 +524,20 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [profile, setProfile] = useState({ issuerName: "", bankInfo: "", closingDay: "末日", invoiceNumber: "" }); // 発行者名・振込先・締め日・登録番号(共通設定)
   const [paymentStatus, setPaymentStatus] = useState({}); // { "2026-8-A社": true, ... } 入金済みかどうか
   const [pdfLayout, setPdfLayout] = useState("portrait"); // "portrait"(縦表示・今の形) | "landscape"(横表示・日付が横並び)
-  const [alwaysTaxEnabled, setAlwaysTaxEnabled] = useState(false); // ONの時、新規入力は毎回自動で税金がかかる
+  const [alwaysTaxEnabled, setAlwaysTaxEnabled] = useState(false); // ONの時、新規入力は毎回自動で消費税がかかる
   const [alwaysTaxRate, setAlwaysTaxRate] = useState(10);
+  const [taxCats, setTaxCats] = useState({ ...DEFAULT_TAX_CATS }); // どの項目に消費税をかけるか
+  const [icsTarget, setIcsTarget] = useState(null); // { title, items }
+  const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
+  useEffect(() => {
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener("online", up);
+    window.addEventListener("offline", down);
+    return () => { window.removeEventListener("online", up); window.removeEventListener("offline", down); };
+  }, []);
+  const [tutorialDone, setTutorialDone] = useState(true); // 使い方の案内を見たか(新しい人だけfalseで始まる)
+  TAX_CATS = taxCats; // 計算用の共通設定に反映(画面を描くたびに最新にする)
 
   const [loading, setLoading] = useState(true);
   const [saveStatus, setSaveStatus] = useState("idle");
@@ -426,11 +550,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const lastSyncedRef = useRef(null); // クラウドに入っている内容(文字列)
   const revRef = useRef(null); // 最後に同期した時のクラウド側 updated_at
   const pushTimerRef = useRef(null);
-  const SYNC_META_KEY = "invoice-app-sync-v1";
+  const latestPayloadRef = useRef(null); // 今のデータ(文字列)。電波が戻った時に送る用
+  // 端末内の保存場所はアカウントごとに分ける(同じスマホで別の人がログインしても混ざらないように)
+  const DATA_KEY = `${STORAGE_KEY}:${userId || "local"}`;
+  const SYNC_META_KEY = `invoice-app-sync-v1:${userId || "local"}`;
 
   const applyData = (data) => {
     setEntries(data.entries || {});
-    setCompanies(data.companies || ["A社", "B社"]);
+    setCompanies(data.companies || []);
     setSitePresets(data.sitePresets || []);
     setContactPresets(data.contactPresets || []);
     setRelations(data.relations || { companies: [], persons: [] });
@@ -448,13 +575,32 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setPdfLayout(data.pdfLayout || "portrait");
     setAlwaysTaxEnabled(!!data.alwaysTaxEnabled);
     setAlwaysTaxRate(data.alwaysTaxRate || 10);
+    setTaxCats({ ...DEFAULT_TAX_CATS, ...(data.taxCats || {}) });
+    setTutorialDone(data.tutorialDone ?? true);
   };
 
-  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate });
+  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone });
 
   useEffect(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      let raw = localStorage.getItem(DATA_KEY);
+      if (!raw) {
+        // 旧バージョン(アカウントで分けていなかった頃)のデータの引き継ぎ
+        // 持ち主が分かる時はその人だけ、持ち主の記録がない古いデータは最初にログインした人が引き継ぐ
+        const legacy = localStorage.getItem(STORAGE_KEY);
+        if (legacy) {
+          let owner = null;
+          try { const lm = JSON.parse(localStorage.getItem("invoice-app-sync-v1") || "null"); owner = lm && lm.uid; } catch (e) { /* 無視 */ }
+          if (!owner || owner === userId) {
+            raw = legacy;
+            localStorage.setItem(DATA_KEY, legacy);
+            const lmRaw = localStorage.getItem("invoice-app-sync-v1");
+            if (lmRaw) localStorage.setItem(SYNC_META_KEY, lmRaw);
+            localStorage.removeItem(STORAGE_KEY);
+            localStorage.removeItem("invoice-app-sync-v1");
+          }
+        }
+      }
       if (raw) {
         hadLocalRef.current = true;
         applyData(JSON.parse(raw));
@@ -471,7 +617,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setSaveStatus("saving");
     try {
       const payload = JSON.stringify(getDataObj());
-      localStorage.setItem(STORAGE_KEY, payload);
+      localStorage.setItem(DATA_KEY, payload);
+      latestPayloadRef.current = payload;
       setSaveStatus("saved");
       // クラウド保存: 内容が変わっていたら少し待ってから送る
       if (syncReadyRef.current && userId && canonStr(JSON.parse(payload)) !== lastSyncedRef.current) {
@@ -483,7 +630,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, loading]);
+  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, loading]);
 
   // ---------- クラウド保存(同期) ----------
   const readSyncMeta = () => {
@@ -538,6 +685,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         if (cancelled) return;
         if (error) {
           setSyncState("unavailable");
+          if (!hadLocalRef.current) setTutorialDone(false);
           return;
         }
         const meta = readSyncMeta();
@@ -545,7 +693,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         if (!remote) {
           syncReadyRef.current = true;
           if (hadLocalRef.current) await pushToCloud(localPayload);
-          else setSyncState("ok");
+          else { setTutorialDone(false); setSyncState("ok"); }
           return;
         }
         revRef.current = remote.updated_at;
@@ -578,6 +726,31 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     })();
     return () => { cancelled = true; };
   }, [loading, userId]);
+
+  // アプリに戻ってきた時、別の端末で更新されていたら最新を取り込む
+  useEffect(() => {
+    if (!userId) return;
+    const onVisible = async () => {
+      if (document.visibilityState !== "visible" || !syncReadyRef.current || !navigator.onLine) return;
+      try {
+        const { data: cur, error } = await supabase.from("app_data").select("data, updated_at").eq("user_id", userId).maybeSingle();
+        if (error || !cur) return;
+        if (cur.updated_at === revRef.current) {
+          // クラウドは変わっていない。電波がない間に変えた分があれば送る
+          if (readSyncMeta().dirty && latestPayloadRef.current) pushToCloud(latestPayloadRef.current);
+          return;
+        }
+        if (readSyncMeta().dirty) { setSyncConflict({ remote: cur.data, rev: cur.updated_at }); return; }
+        revRef.current = cur.updated_at;
+        lastSyncedRef.current = canonStr(cur.data);
+        applyData(cur.data);
+        saveSyncMeta({ rev: cur.updated_at, dirty: false });
+      } catch (e) { /* 電波がない時などは何もしない */ }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => { document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("online", onVisible); };
+  }, [userId]);
 
   const resolveConflict = async (useCloud) => {
     const c = syncConflict;
@@ -615,22 +788,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const daysInMonth = new Date(year, month, 0).getDate();
   const firstWeekday = new Date(year, month - 1, 1).getDay();
 
-  const monthTotal = useMemo(() => {
-    let t = 0;
-    Object.entries(entries).forEach(([k, jobs]) => {
-      if (k.startsWith(monthKey(year, month))) t += dayTotal(jobs);
-    });
-    return t;
-  }, [entries, year, month]);
+  // 締め日に合わせた「この月分」の期間(20日締めなら 前月21日〜当月20日)
+  const period = invoicePeriod(year, month, profile.closingDay);
+  const periodRows = useMemo(() => buildPersonRows(entries, period), [entries, period.start, period.end, taxCats]);
+  const periodCompanyTotals = useMemo(() => companyTotals(periodRows), [periodRows]);
+  const monthTotal = periodCompanyTotals.reduce((s, [, sm]) => s + sm.total, 0);
 
   // カレンダー画面の「今月の合計」に出す入金状況バッジ用
-  const monthCompaniesForPayment = useMemo(() => {
-    const set = new Set();
-    Object.entries(entries).forEach(([k, jobs]) => {
-      if (k.startsWith(monthKey(year, month))) (jobs || []).forEach((j) => set.add(j.company || "全体"));
-    });
-    return Array.from(set);
-  }, [entries, year, month]);
+  const monthCompaniesForPayment = periodCompanyTotals.map(([c]) => c);
   const paymentKeyForCalendar = (companyName) => `${year}-${month}-${companyName}`;
   const paidCompaniesCount = monthCompaniesForPayment.filter((c) => paymentStatus[paymentKeyForCalendar(c)]).length;
   const paymentBadge =
@@ -690,7 +855,13 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   };
 
   if (syncConflict) {
-    return <SyncConflictScreen onChoose={resolveConflict} />;
+    const info = (d) => {
+      const ks = Object.keys((d && d.entries) || {}).filter((k) => (d.entries[k] || []).length > 0).sort();
+      return { days: ks.length, last: ks.length ? ks[ks.length - 1] : null };
+    };
+    let cloudTime = "";
+    try { const t = new Date(syncConflict.rev); cloudTime = `${t.getMonth() + 1}月${t.getDate()}日 ${t.getHours()}:${pad(t.getMinutes())}`; } catch (e) { /* 無視 */ }
+    return <SyncConflictScreen onChoose={resolveConflict} localInfo={info(getDataObj())} remoteInfo={{ ...info(syncConflict.remote), time: cloudTime }} />;
   }
 
   if (loading) {
@@ -752,6 +923,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
       <JobDetail
         dateKey={selectedDate}
         job={initial}
+        isNew={editingIndex === null}
         onSave={(jobsArray) => {
           // jobsArray: [本人分, 追加した人の分, ...]
           if (editingIndex !== null) {
@@ -815,6 +987,10 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         entries={entries}
         comboPresets={comboPresets}
         sitePresets={sitePresets}
+        companies={companies}
+        ninkuPresets={ninkuPresets}
+        alwaysTaxEnabled={alwaysTaxEnabled}
+        alwaysTaxRate={alwaysTaxRate}
         onBack={() => setView("calendar")}
         onApply={(dateKeys, job) => {
           setEntries((prev) => {
@@ -897,6 +1073,9 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         syncState={syncState}
         onExport={exportData}
         onImport={importData}
+        taxCats={taxCats}
+        setTaxCats={setTaxCats}
+        onShowTutorial={() => { setTutorialDone(false); setView("calendar"); }}
       />
     );
   }
@@ -918,6 +1097,11 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             関係先ノート
           </button>
         </div>
+        {!online && (
+          <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 6 }}>
+            <WifiOff size={12} /> 電波なし：この端末に保存中（電波が戻ったら自動でクラウドに送ります）
+          </div>
+        )}
         {saveStatus === "error" && (
           <div title={saveError || ""} style={{ color: "#E85D5D", fontSize: 11, fontWeight: 600, marginBottom: 8 }}>保存に失敗しました</div>
         )}
@@ -944,7 +1128,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
               {paymentBadge.text}
             </span>
           )}
-          <div style={{ color: "#3A2A08", fontSize: 12, fontWeight: 700 }}>今月の合計（タップで請求内容を確認）</div>
+          <div style={{ color: "#3A2A08", fontSize: 12, fontWeight: 700 }}>{period.isMonth ? "今月の合計" : `${month}月分の合計（${period.label}）`}（タップで請求書へ）</div>
           <div style={{ color: "#1C1F26", fontSize: 26, fontWeight: 800 }}>{yen(monthTotal)}</div>
         </button>
 
@@ -970,16 +1154,17 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
                 onClick={() => tapDay(k)}
                 style={{
                   aspectRatio: "1", borderRadius: 10,
-                  border: isPeeking ? "1.5px solid #F5A623" : isToday ? "1.5px solid #6B7280" : "1px solid #2E323C",
+                  border: isPeeking ? "2px solid #F5A623" : isToday ? "2px solid #5D9CE8" : "1px solid #2E323C",
                   background: isPeeking ? "rgba(245,166,35,0.18)" : hasData ? "#2E3A2E" : "#242832",
                   display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
                   cursor: "pointer", padding: 2, gap: 1, position: "relative",
                 }}
               >
-                <span style={{ color: isPeeking ? "#F5A623" : hasData ? "#8FD19E" : "#C7CBD4", fontSize: 13, fontWeight: isToday || isPeeking ? 800 : 600 }}>{day}</span>
-                {hasData && <span style={{ color: isPeeking ? "#F5A623" : "#8FD19E", fontSize: 8, fontWeight: 700 }}>{total >= 10000 ? `${Math.round(total / 1000)}k` : total}</span>}
+                <span style={{ color: isPeeking ? "#F5A623" : hasData ? "#8FD19E" : "#C7CBD4", fontSize: 14, fontWeight: isToday || isPeeking ? 800 : 600, lineHeight: 1.1 }}>{day}</span>
+                {hasData && <span style={{ color: isPeeking ? "#F5A623" : "#C9EBD1", fontSize: 11, fontWeight: 800, lineHeight: 1.1, letterSpacing: -0.3 }}>{shortYen(total)}</span>}
+                {isToday && !hasData && <span style={{ color: "#5D9CE8", fontSize: 9, fontWeight: 800, lineHeight: 1 }}>今日</span>}
                 {jobs.length > 1 && (
-                  <span style={{ position: "absolute", top: 2, right: 2, background: "#F5A623", color: "#1C1F26", fontSize: 7, fontWeight: 800, borderRadius: 6, padding: "0 3px" }}>
+                  <span style={{ position: "absolute", top: 2, right: 2, background: "#F5A623", color: "#1C1F26", fontSize: 9, fontWeight: 800, borderRadius: 6, padding: "0 4px", lineHeight: 1.3 }}>
                     {jobs.length}
                   </span>
                 )}
@@ -1010,6 +1195,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             >
               {peekHasData ? "詳しく見る・修正する" : "入力する"}
             </button>
+            {peekHasData && (
+              <button
+                onClick={() => setIcsTarget({ title: `${month}月${Number(peekDate.split("-")[2])}日の予定`, items: peekJobs.map((job, idx) => ({ date: peekDate, idx, job })) })}
+                style={{ marginTop: 8, width: "100%", background: "none", border: "1px solid #444A58", borderRadius: 10, padding: "8px", color: "#C7CBD4", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+              >
+                <CalendarPlus size={14} /> iPhoneのカレンダーに入れる
+              </button>
+            )}
           </div>
         )}
 
@@ -1018,6 +1211,18 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
           style={{ marginTop: 14, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 12, padding: "11px", color: "#F5A623", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
         >
           <Zap size={14} /> まとめて予定を編集する
+        </button>
+        <button
+          onClick={() => {
+            const todayKey = keyOf(todayObj.getFullYear(), todayObj.getMonth() + 1, todayObj.getDate());
+            const items = [];
+            Object.entries(entries).filter(([k]) => k.startsWith(monthKey(year, month)) && k >= todayKey).sort(([a], [b]) => a.localeCompare(b))
+              .forEach(([k, jobs]) => (jobs || []).forEach((job, idx) => items.push({ date: k, idx, job })));
+            setIcsTarget({ title: `${year}年${month}月の今日以降の予定`, items });
+          }}
+          style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #6B7280", borderRadius: 12, padding: "11px", color: "#8A8F9C", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+        >
+          <CalendarPlus size={14} /> 予定をiPhoneのカレンダーに入れる
         </button>
         <button
           onClick={() => setView("history")}
@@ -1047,6 +1252,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
           {APP_VERSION}
         </p>
       </div>
+      {icsTarget && <IcsExportModal items={icsTarget.items} title={icsTarget.title} onClose={() => setIcsTarget(null)} />}
+      {!tutorialDone && <TutorialOverlay onDone={() => setTutorialDone(true)} />}
       <style>{`
         *, *::before, *::after { box-sizing: border-box; }
         html, body { width: 100%; overflow-x: hidden; }
@@ -1240,7 +1447,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                     {j.memo && (
                       <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>内容：{j.memo}</div>
                     )}
-                    <div style={{ color: "#6B7280", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 税金${yen(totalTax(j))}` : ""}</div>
+                    <div style={{ color: "#6B7280", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 消費税${yen(totalTax(j))}` : ""}</div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <span style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{yen(jobTotal(j))}</span>
@@ -1297,48 +1504,64 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
             <div style={{ color: "#fff", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
 
-            <div style={{ marginTop: 22, borderTop: "1px solid #333846", paddingTop: 16 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>現場名</div>
-              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{jobs[detailIdx].site || "未入力"}</div>
-            </div>
-
-            <div style={{ marginTop: 18, borderTop: "1px solid #333846", paddingTop: 16 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>担当者</div>
-              <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{jobs[detailIdx].contactName || "未入力"}</div>
-            </div>
-
-            <div style={{ marginTop: 18 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>電話番号</div>
-              {jobs[detailIdx].contactPhone ? (
-                <a href={`tel:${jobs[detailIdx].contactPhone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 24, fontWeight: 800, textDecoration: "none", display: "inline-block", marginTop: 4 }}>
-                  {jobs[detailIdx].contactPhone}
-                  <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 2 }}>📞 タップで発信</div>
-                </a>
-              ) : (
-                <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>未入力</div>
-              )}
-            </div>
-
-            <div style={{ marginTop: 18 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>住所</div>
-              {jobs[detailIdx].siteAddress ? (
-                <a
-                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(jobs[detailIdx].siteAddress)}`}
-                  target="_blank" rel="noopener noreferrer"
-                  style={{ display: "block", color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6, whiteSpace: "pre-wrap", textDecoration: "underline", textDecorationColor: "#5AC878" }}
-                >
-                  {jobs[detailIdx].siteAddress}
-                  <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 4, textDecoration: "none" }}>📍 タップでGoogleマップを開く</div>
-                </a>
-              ) : (
-                <div style={{ color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6 }}>未入力</div>
-              )}
-            </div>
-
-            <div style={{ marginTop: 18 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 13, fontWeight: 700 }}>内容メモ</div>
-              <div style={{ color: "#fff", fontSize: 17, marginTop: 4, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{jobs[detailIdx].memo || "未入力"}</div>
-            </div>
+            {(() => {
+              const dj = jobs[detailIdx];
+              const people = [dj.personName, ...(dj.extraPeople || []).map((p) => p.name)].filter(Boolean);
+              const label = { color: "#8A8F9C", fontSize: 13, fontWeight: 700 };
+              const block = { marginTop: 18, borderTop: "1px solid #333846", paddingTop: 14 };
+              const nothing = !dj.site && !dj.contactName && !dj.contactPhone && !dj.siteAddress && !dj.memo;
+              return (
+                <>
+                  <div style={{ marginTop: 14, background: "#1C1F26", borderRadius: 12, padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <div>
+                      <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700 }}>この仕事の金額{(dj.extraPeople || []).length > 0 ? `（${(dj.extraPeople || []).length + 1}人分）` : ""}</div>
+                      {people.length > 0 && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 2 }}>{people.join("・")}</div>}
+                    </div>
+                    <div style={{ color: "#F5A623", fontSize: 24, fontWeight: 800 }}>{yen(jobTotal(dj))}</div>
+                  </div>
+                  {dj.site && (
+                    <div style={block}>
+                      <div style={label}>現場名</div>
+                      <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{dj.site}</div>
+                    </div>
+                  )}
+                  {(dj.contactName || dj.contactPhone) && (
+                    <div style={block}>
+                      <div style={label}>担当者</div>
+                      {dj.contactName && <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{dj.contactName}</div>}
+                      {dj.contactPhone && (
+                        <a href={`tel:${dj.contactPhone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 24, fontWeight: 800, textDecoration: "none", display: "inline-block", marginTop: 4 }}>
+                          {dj.contactPhone}
+                          <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 2 }}>📞 タップで発信</div>
+                        </a>
+                      )}
+                    </div>
+                  )}
+                  {dj.siteAddress && (
+                    <div style={block}>
+                      <div style={label}>住所</div>
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(dj.siteAddress)}`}
+                        target="_blank" rel="noopener noreferrer"
+                        style={{ display: "block", color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6, whiteSpace: "pre-wrap", textDecoration: "underline", textDecorationColor: "#5AC878" }}
+                      >
+                        {dj.siteAddress}
+                        <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 4, textDecoration: "none" }}>📍 タップでGoogleマップを開く</div>
+                      </a>
+                    </div>
+                  )}
+                  {dj.memo && (
+                    <div style={block}>
+                      <div style={label}>内容メモ</div>
+                      <div style={{ color: "#fff", fontSize: 17, marginTop: 4, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{dj.memo}</div>
+                    </div>
+                  )}
+                  {nothing && (
+                    <div style={{ marginTop: 16, color: "#6B7280", fontSize: 12, lineHeight: 1.6 }}>現場名・担当者・住所・メモは、編集画面から入れておくとここに大きく出ます。</div>
+                  )}
+                </>
+              );
+            })()}
 
             <button
               onClick={() => { const i = detailIdx; setDetailIdx(null); onOpenEdit(i); }}
@@ -1545,6 +1768,24 @@ function QuickExpenseModal({ job, onClose, onSave }) {
 
 // ------------------- 費用・残業をまとめて編集する画面(残業代・燃料費・諸経費) -------------------
 // 最初は閉じていて、タップした時だけ中身(入力欄)が開く折りたたみ枠
+// 残業時間をワンタップで入れるボタン(分で保存)
+const OT_QUICK = [[30, "30分"], [60, "1時間"], [90, "1.5時間"], [120, "2時間"], [180, "3時間"]];
+function OvertimeQuickChips({ minStr, onPick }) {
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+      {OT_QUICK.map(([v, l]) => (
+        <button
+          key={v}
+          onClick={() => onPick(Number(minStr || 0) === v ? "" : String(v))}
+          style={{ padding: "7px 11px", borderRadius: 16, fontSize: 13, fontWeight: 700, cursor: "pointer", border: Number(minStr || 0) === v ? "1.5px solid #F5A623" : "1px solid #333846", background: Number(minStr || 0) === v ? "rgba(245,166,35,0.15)" : "#1C1F26", color: Number(minStr || 0) === v ? "#F5A623" : "#C7CBD4" }}
+        >
+          {l}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function FoldSection({ title, summary, children }) {
   const [open, setOpen] = useState(false);
   return (
@@ -1581,6 +1822,10 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
   const addTransport = () => setTransports((prev) => [...prev, { ...emptyTransport(), id: Date.now() + Math.random() }]);
   const updTransport = (id, patch) => setTransports((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
   const delTransport = (id) => setTransports((prev) => prev.filter((t) => t.id !== id));
+  const [highways, setHighways] = useState(job.highways && job.highways.length ? job.highways : []);
+  const addHighway = () => setHighways((prev) => [...prev, { ...emptyHighway(), id: Date.now() + Math.random() }]);
+  const updHighway = (id, patch) => setHighways((prev) => prev.map((h) => (h.id === id ? { ...h, ...patch } : h)));
+  const delHighway = (id) => setHighways((prev) => prev.filter((h) => h.id !== id));
 
   const save = () => onSave({
     overtimeMode: otMode,
@@ -1589,6 +1834,7 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
     overtimeAmount: otAmount,
     expenses,
     transports,
+    highways,
   });
 
   const title = (t) => <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 800, margin: "18px 0 8px" }}>{t}</div>;
@@ -1606,6 +1852,7 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
         <Chip active={otMode === "time"} onClick={() => setOtMode("time")}>時間で計算</Chip>
         <Chip active={otMode === "manual"} onClick={() => setOtMode("manual")}>金額を直接入力</Chip>
       </ChipRow>
+      {otMode === "time" && <OvertimeQuickChips minStr={otMin} onPick={setOtMin} />}
       {otMode === "time" ? (
         <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
           <input type="text" inputMode="numeric" placeholder="残業（分）" value={otMin} onChange={(e) => setOtMin(digits(e.target.value))} style={numInput} />
@@ -1642,6 +1889,26 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
       {transports.length > 0 && (
         <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>燃料費 小計 {yen(transportsTotal(transports))}</div>
       )}
+      </FoldSection>
+
+      <FoldSection title="高速代" summary={`${highways.length}件 ・ ${yen(highwaysTotal(highways))}`}>
+      {highways.map((h) => (
+        <div key={h.id} style={box}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input value={h.fromIC || ""} onChange={(e) => updHighway(h.id, { fromIC: e.target.value })} placeholder="〇〇" style={{ ...numInput, flex: "1 1 60px" }} />
+            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC〜</span>
+            <input value={h.toIC || ""} onChange={(e) => updHighway(h.id, { toIC: e.target.value })} placeholder="〇〇" style={{ ...numInput, flex: "1 1 60px" }} />
+            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC</span>
+            <button onClick={() => delHighway(h.id)} style={relSmallBtn}><Trash2 size={15} color="#8A8F9C" /></button>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input type="text" inputMode="numeric" placeholder="片道の金額" value={h.amount || ""} onChange={(e) => updHighway(h.id, { amount: digits(e.target.value) })} style={numInput} />
+            <Chip active={!!h.roundTrip} onClick={() => updHighway(h.id, { roundTrip: !h.roundTrip })}>往復</Chip>
+            <span style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>{yen(highwayItemTotal(h))}</span>
+          </div>
+        </div>
+      ))}
+      <button onClick={addHighway} style={addBtn}>＋ 高速代を追加</button>
       </FoldSection>
 
       <FoldSection title="諸経費" summary={`${expenses.length}件 ・ ${yen(expensesTotal(expenses))}`}>
@@ -1721,7 +1988,7 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
@@ -1761,7 +2028,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
     if ((contactPresets || []).some((c) => c.name === name && c.phone === phone)) return;
     setContactPresets([...(contactPresets || []), { name, phone }]);
   };
-  const [personName, setPersonName] = useState(job.personName || (namePresets.length > 0 ? namePresets[0] : ""));
+  const [personName, setPersonName] = useState(job.personName || (isNew && namePresets.length > 0 ? namePresets[0] : ""));
   const [ninku, setNinku] = useState(job.ninku || 0);
   const [overtimeMode, setOvertimeMode] = useState(job.overtimeMode || "time");
   const [overtimeMinStr, setOvertimeMinStr] = useState(job.overtimeMin ? String(job.overtimeMin) : "");
@@ -1797,7 +2064,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
       id: Date.now() + Math.random(), name: "", ninku: 0,
       overtimeMode: "time", overtimeMinStr: "", overtimeRateStr: (overtimeRatePresets.length > 0 ? String(overtimeRatePresets[0]) : "2500"), overtimeManual: 0,
       transports: [], highways: [], expenses: [],
-      taxEnabled, taxRateStr, // 本体で今設定してる税金の状態をそのまま引き継ぐ
+      taxEnabled, taxRateStr, // 本体で今設定してる消費税の状態をそのまま引き継ぐ
     }]);
   };
   const removePerson = (id) => setExtraPeople((prev) => prev.filter((p) => p.id !== id));
@@ -1838,7 +2105,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
     setExtraPeople((prev) => prev.map((p) => (p.id === personId ? { ...p, expenses: p.expenses.filter((e) => e.id !== expId) } : p)));
   };
   const personTotal = (p) => Number(p.ninku || 0) + personOvertimeAmount(p) + transportsTotal(p.transports) + highwaysTotal(p.highways) + expensesTotal(p.expenses) + personTaxAmount(p);
-  const personTaxAmount = (p) => (p.taxEnabled ? Math.round((Number(p.ninku || 0) + personOvertimeAmount(p) + expensesTotal(p.expenses)) * (Number(p.taxRateStr || 0) / 100)) : 0);
+  const personTaxAmount = (p) => totalTax({ ninku: Number(p.ninku || 0), overtimeAmount: personOvertimeAmount(p), expenses: p.expenses, transports: p.transports, highways: p.highways, taxEnabled: p.taxEnabled, taxRate: Number(p.taxRateStr || 0) });
 
   // 追加の人の「+その他」諸経費モーダル用(nullなら非表示、値があれば対象の人のID)
   const [showAddExpenseForPerson, setShowAddExpenseForPerson] = useState(null);
@@ -1910,10 +2177,13 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
   const expensesSum = expensesTotal(expenses);
   const transportsSum = transportsTotal(transports);
   const highwaysSum = highwaysTotal(highways);
-  const ninkuTaxYen = taxEnabled ? Math.round(Number(ninku || 0) * (Number(taxRateStr || 0) / 100)) : 0;
-  const overtimeTaxYen = taxEnabled ? Math.round(overtimeAmount * (Number(taxRateStr || 0) / 100)) : 0;
-  const expensesTaxYen = taxEnabled ? Math.round(expensesSum * (Number(taxRateStr || 0) / 100)) : 0;
-  const total = Number(ninku || 0) + overtimeAmount + expensesSum + transportsSum + highwaysSum + ninkuTaxYen + overtimeTaxYen + expensesTaxYen;
+  const curRate = taxEnabled ? Number(taxRateStr || 0) : 0;
+  const mainTax = totalTax({ ninku: Number(ninku || 0), overtimeAmount, expenses, transports, highways, taxEnabled, taxRate: Number(taxRateStr || 0) });
+  const ninkuTaxYen = partTax(ninku, "ninku", curRate);
+  const overtimeTaxYen = partTax(overtimeAmount, "overtime", curRate);
+  const expensesTaxYen = partTax(expensesSum, "expense", curRate);
+  const total = Number(ninku || 0) + overtimeAmount + expensesSum + transportsSum + highwaysSum + mainTax;
+  const taxTargetsLabel = Object.keys(TAX_CAT_LABELS).filter((k) => TAX_CATS[k]).map((k) => TAX_CAT_LABELS[k]).join("・") || "なし";
   const [y, m, d] = dateKey.split("-").map(Number);
 
   // 現在の入力内容を正規化(比較用)。会社・現場名・人工・残業代・燃料費・高速代・諸経費の中身がすべて一致した時だけ「重複」とみなす
@@ -2055,36 +2325,6 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
           </div>
         </div>
 
-        <Section collapsible label="名前（任意）">
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
-            {namePresets.length > 0 && <EditToggleButton editing={editingNames} onClick={() => setEditingNames((v) => !v)} />}
-          </div>
-          <RecentPresetChips
-            items={namePresets}
-            renderItem={(n) => (
-              <ChipWithDelete key={n} editing={editingNames} onDelete={() => requestDelete("name", n, n)}>
-                <Chip active={personName === n} onClick={() => (editingNames ? null : setPersonName(n))}>{n}</Chip>
-              </ChipWithDelete>
-            )}
-            trailing={!editingNames && <Chip onClick={() => setShowAddName(true)} isAdd><Plus size={14} /></Chip>}
-          />
-          {personName && !namePresets.includes(personName) && (
-            <PresetPrompt label={`「${personName}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, personName])} />
-          )}
-          <ManualInput placeholder="例: 山田" value={personName} onChange={setPersonName} />
-        </Section>
-
-        <Section collapsible label="税金">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>ONにすると、人工・残業代・諸経費すべてに一括で税率がかかります</div>
-          <Chip active={taxEnabled} onClick={() => setTaxEnabled((v) => !v)}>税金を適用する{taxEnabled ? "✓" : ""}</Chip>
-          {taxEnabled && (
-            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10 }}>
-              <input type="text" inputMode="numeric" value={taxRateStr} onChange={(e) => setTaxRateStr(e.target.value.replace(/[^0-9]/g, ""))} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
-              <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 税金合計 {yen(ninkuTaxYen + overtimeTaxYen + expensesTaxYen)}</span>
-            </div>
-          )}
-        </Section>
-
         <Section collapsible label="会社">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingCompanies} onClick={() => setEditingCompanies((v) => !v)} />
@@ -2155,6 +2395,25 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
         </Section>
 
 
+        <Section collapsible label="名前（任意）">
+          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+            {namePresets.length > 0 && <EditToggleButton editing={editingNames} onClick={() => setEditingNames((v) => !v)} />}
+          </div>
+          <RecentPresetChips
+            items={namePresets}
+            renderItem={(n) => (
+              <ChipWithDelete key={n} editing={editingNames} onDelete={() => requestDelete("name", n, n)}>
+                <Chip active={personName === n} onClick={() => (editingNames ? null : setPersonName(n))}>{n}</Chip>
+              </ChipWithDelete>
+            )}
+            trailing={!editingNames && <Chip onClick={() => setShowAddName(true)} isAdd><Plus size={14} /></Chip>}
+          />
+          {personName && !namePresets.includes(personName) && (
+            <PresetPrompt label={`「${personName}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, personName])} />
+          )}
+          <ManualInput placeholder="例: 山田" value={personName} onChange={setPersonName} />
+        </Section>
+
         <Section collapsible label="人工（1日あたり）">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingNinku} onClick={() => setEditingNinku((v) => !v)} />
@@ -2170,7 +2429,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
           />
           {ninku && !ninkuPresets.includes(Number(ninku)) && <PresetPrompt label={`「${yen(ninku)}」をプリセットに追加する？`} onYes={registerNinkuPreset} />}
           <ManualInput placeholder="金額を直接入力" value={ninku === 0 ? "" : String(ninku)} onChange={(v) => setNinku(v.replace(/[^0-9]/g, ""))} numeric />
-          {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 税金 {yen(ninkuTaxYen)}</div>}
+          {ninkuTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(ninkuTaxYen)}</div>}
         </Section>
 
         <Section collapsible label="残業代">
@@ -2195,9 +2454,10 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
               />
             </div>
           )}
+          {overtimeMode === "time" && <OvertimeQuickChips minStr={overtimeMinStr} onPick={setOvertimeMinStr} />}
           {overtimeMode === "time" ? (
             <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-              <LabeledField label="時間(分)">
+              <LabeledField label="残業時間（分）">
                 <input type="text" inputMode="numeric" value={overtimeMinStr} placeholder="0" onChange={(e) => setOvertimeMinStr(e.target.value.replace(/[^0-9]/g, ""))} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
               </LabeledField>
               <LabeledField label="時給換算(円/時)">
@@ -2208,7 +2468,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
             <ManualInput placeholder="残業代の金額" value={overtimeManual === 0 ? "" : String(overtimeManual)} onChange={(v) => setOvertimeManual(v.replace(/[^0-9]/g, ""))} numeric />
           )}
           <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 6 }}>→ 残業代 {yen(overtimeAmount)}</div>
-          {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 4 }}>→ 税金 {yen(overtimeTaxYen)}</div>}
+          {overtimeTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 4 }}>→ 消費税 {yen(overtimeTaxYen)}</div>}
         </Section>
 
         <Section collapsible label="燃料費">
@@ -2370,7 +2630,18 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
               <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right" }}>小計 {yen(expensesSum)}</div>
             </div>
           )}
-          {taxEnabled && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 税金 {yen(expensesTaxYen)}</div>}
+          {expensesTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(expensesTaxYen)}</div>}
+        </Section>
+
+        <Section collapsible label="消費税">
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8, lineHeight: 1.6 }}>ONにすると「{taxTargetsLabel}」に消費税がかかります（対象の項目は設定で変えられます）</div>
+          <Chip active={taxEnabled} onClick={() => setTaxEnabled((v) => !v)}>消費税をかける{taxEnabled ? "✓" : ""}</Chip>
+          {taxEnabled && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10 }}>
+              <input type="text" inputMode="numeric" value={taxRateStr} onChange={(e) => setTaxRateStr(e.target.value.replace(/[^0-9]/g, ""))} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
+              <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 消費税 {yen(mainTax)}</span>
+            </div>
+          )}
         </Section>
 
         {extraPeople.map((p, idx) => (
@@ -2393,15 +2664,6 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
             <ManualInput placeholder="例: 佐藤" value={p.name} onChange={(v) => updatePerson(p.id, { name: v })} />
             {p.name && !namePresets.includes(p.name) && (
               <PresetPrompt label={`「${p.name}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, p.name])} />
-            )}
-
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>税金</div>
-            <Chip active={p.taxEnabled} onClick={() => updatePerson(p.id, { taxEnabled: !p.taxEnabled })}>税金を適用する{p.taxEnabled ? "✓" : ""}</Chip>
-            {p.taxEnabled && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
-                <input type="text" inputMode="numeric" value={p.taxRateStr} onChange={(e) => updatePerson(p.id, { taxRateStr: e.target.value.replace(/[^0-9]/g, "") })} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
-                <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 税金合計 {yen(personTaxAmount(p))}</span>
-              </div>
             )}
 
             <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工</div>
@@ -2427,9 +2689,10 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
                 </ChipRow>
               </div>
             )}
+            {p.overtimeMode === "time" && <OvertimeQuickChips minStr={p.overtimeMinStr} onPick={(v) => updatePerson(p.id, { overtimeMinStr: v })} />}
             {p.overtimeMode === "time" ? (
               <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                <LabeledField label="時間(分)">
+                <LabeledField label="残業時間（分）">
                   <input type="text" inputMode="numeric" value={p.overtimeMinStr} placeholder="0" onChange={(e) => updatePerson(p.id, { overtimeMinStr: e.target.value.replace(/[^0-9]/g, "") })} style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
                 </LabeledField>
                 <LabeledField label="時給換算(円/時)">
@@ -2522,7 +2785,7 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
 
             <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>諸経費</div>
             <ChipRow>
-              {EXPENSE_LABEL_PRESETS.map((label) => (
+              {expenseLabelPresets.map((label) => (
                 <Chip key={label} onClick={() => addPersonExpense(p.id, label)}>{label}</Chip>
               ))}
               <Chip onClick={() => setShowAddExpenseForPerson(p.id)} isAdd><Plus size={14} /> その他</Chip>
@@ -2539,6 +2802,15 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>消費税</div>
+            <Chip active={p.taxEnabled} onClick={() => updatePerson(p.id, { taxEnabled: !p.taxEnabled })}>消費税をかける{p.taxEnabled ? "✓" : ""}</Chip>
+            {p.taxEnabled && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+                <input type="text" inputMode="numeric" value={p.taxRateStr} onChange={(e) => updatePerson(p.id, { taxRateStr: e.target.value.replace(/[^0-9]/g, "") })} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
+                <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 消費税 {yen(personTaxAmount(p))}</span>
               </div>
             )}
 
@@ -2579,8 +2851,8 @@ function JobDetail({ dateKey, job, onSave, onBack, expenseLabelPresets, setExpen
           <div style={{ color: "#1C1F26", fontSize: 24, fontWeight: 800 }}>
             {yen(total + extraPeople.reduce((s, p) => s + personTotal(p), 0))}
           </div>
-          {(ninkuTaxYen + overtimeTaxYen + expensesTaxYen + extraPeople.reduce((s, p) => s + personTaxAmount(p), 0)) > 0 && (
-            <div style={{ color: "#3A2A08", fontSize: 11, marginTop: 4 }}>うち税金 {yen(ninkuTaxYen + overtimeTaxYen + expensesTaxYen + extraPeople.reduce((s, p) => s + personTaxAmount(p), 0))}</div>
+          {(mainTax + extraPeople.reduce((s, p) => s + personTaxAmount(p), 0)) > 0 && (
+            <div style={{ color: "#3A2A08", fontSize: 11, marginTop: 4 }}>うち消費税 {yen(mainTax + extraPeople.reduce((s, p) => s + personTaxAmount(p), 0))}（請求書では会社ごとにまとめて計算）</div>
           )}
         </div>
 
@@ -2741,11 +3013,16 @@ function ChipWithDelete({ editing, onDelete, children }) {
 }
 
 // ------------------- まとめて予定追加画面 -------------------
-function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePresets, onBack, onApply, onBulkDelete, onBulkTax }) {
+function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePresets, companies, ninkuPresets, alwaysTaxEnabled, alwaysTaxRate, onBack, onApply, onBulkDelete, onBulkTax }) {
   const [mode, setMode] = useState("add"); // "add" | "delete" | "tax"
   const [year, setYear] = useState(initialYear);
   const [month, setMonth] = useState(initialMonth);
-  const [selectedPreset, setSelectedPreset] = useState(comboPresets[0] || null);
+  const [selectedPreset, setSelectedPreset] = useState(comboPresets[0] || "custom");
+  // ワンタップ登録がなくても、その場で会社と人工を選んで追加できる
+  const [customCompany, setCustomCompany] = useState(companies[companies.length - 1] || "");
+  const [customNinku, setCustomNinku] = useState(ninkuPresets[0] ? String(ninkuPresets[0]) : "");
+  const customJob = { ...emptyJob(alwaysTaxEnabled, alwaysTaxRate), company: customCompany.trim(), ninku: Number(customNinku || 0) };
+  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() && Number(customNinku) > 0 ? customJob : null) : selectedPreset;
   const [overrideSite, setOverrideSite] = useState(""); // 空なら現場名はプリセットのまま
   const [selectedDates, setSelectedDates] = useState([]); // ["2026-08-07", ...]
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
@@ -2768,15 +3045,15 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
   };
 
   const apply = () => {
-    if (!selectedPreset || selectedDates.length === 0) return;
-    const { id, ...job } = selectedPreset;
+    if (!effectivePreset || selectedDates.length === 0) return;
+    const { id, ...job } = effectivePreset;
     const finalJob = overrideSite ? { ...job, site: overrideSite } : job;
     onApply(selectedDates, { ...finalJob });
   };
 
   const selectedDatesWithData = selectedDates.filter((k) => (entries[k] || []).length > 0);
 
-  const modeTitle = mode === "add" ? "まとめて予定を追加" : mode === "delete" ? "まとめて予定を削除" : "まとめて税金を設定";
+  const modeTitle = mode === "add" ? "まとめて予定を追加" : mode === "delete" ? "まとめて予定を削除" : "まとめて消費税を設定";
 
   return (
     <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
@@ -2789,22 +3066,14 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
         <ChipRow>
           <Chip active={mode === "add"} onClick={() => { setMode("add"); setSelectedDates([]); }}>まとめて追加</Chip>
           <Chip active={mode === "delete"} onClick={() => { setMode("delete"); setSelectedDates([]); }}>まとめて削除</Chip>
-          <Chip active={mode === "tax"} onClick={() => { setMode("tax"); setSelectedDates([]); }}>まとめて税金</Chip>
+          <Chip active={mode === "tax"} onClick={() => { setMode("tax"); setSelectedDates([]); }}>まとめて消費税</Chip>
         </ChipRow>
         <div style={{ marginBottom: 18 }} />
 
-        {mode === "add" && comboPresets.length === 0 && (
-          <div style={{ textAlign: "center", padding: "30px 0", color: "#8A8F9C", fontSize: 13, lineHeight: 1.7 }}>
-            まだワンタップ用のプリセットがありません。<br />
-            先に通常の入力画面で会社・人工などを入力し、<br />
-            「ワンタップ用に登録する」から作成してください。
-          </div>
-        )}
-
-        {mode === "add" && comboPresets.length > 0 && (
+        {mode === "add" && (
           <>
             <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 追加する内容を選ぶ</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 22 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: selectedPreset === "custom" ? 10 : 22 }}>
               {comboPresets.map((p) => (
                 <button
                   key={p.id}
@@ -2822,7 +3091,31 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                   <span style={{ fontWeight: 500, fontSize: 11, opacity: 0.8 }}>{yen(jobTotal(p))}</span>
                 </button>
               ))}
+              <button
+                onClick={() => setSelectedPreset("custom")}
+                style={{
+                  padding: "10px 14px", borderRadius: 12,
+                  border: selectedPreset === "custom" ? "1.5px solid #F5A623" : "1px dashed #F5A623",
+                  background: selectedPreset === "custom" ? "rgba(245,166,35,0.15)" : "#242832",
+                  color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer",
+                }}
+              >
+                ＋ 会社と人工を選んで追加
+              </button>
             </div>
+            {selectedPreset === "custom" && (
+              <div style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12, marginBottom: 22 }}>
+                <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>会社</div>
+                {companies.length > 0 && (
+                  <RecentPresetChips items={companies} renderItem={(c) => <Chip key={c} active={customCompany === c} onClick={() => setCustomCompany(c)}>{c}</Chip>} />
+                )}
+                <ManualInput placeholder="会社名を入力" value={customCompany} onChange={setCustomCompany} />
+                <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工（1日あたり）</div>
+                <RecentPresetChips items={ninkuPresets} renderItem={(v) => <Chip key={v} active={Number(customNinku) === v} onClick={() => setCustomNinku(String(v))}>{yen(v)}</Chip>} />
+                <ManualInput placeholder="金額を入力" value={customNinku} onChange={(v) => setCustomNinku(v.replace(/[^0-9]/g, ""))} numeric />
+                <div style={{ color: "#6B7280", fontSize: 11, marginTop: 8 }}>現場名や残業などは、追加したあと各日の画面で直せます。</div>
+              </div>
+            )}
 
             {sitePresets.length > 0 && (
               <>
@@ -2848,10 +3141,10 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
 
         {mode === "tax" && (
           <>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 税金の設定を選ぶ</div>
+            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 消費税の設定を選ぶ</div>
             <ChipRow>
-              <Chip active={bulkTaxEnabled} onClick={() => setBulkTaxEnabled(true)}>税金を適用する</Chip>
-              <Chip active={!bulkTaxEnabled} onClick={() => setBulkTaxEnabled(false)}>税金を適用しない（解除）</Chip>
+              <Chip active={bulkTaxEnabled} onClick={() => setBulkTaxEnabled(true)}>消費税をかける</Chip>
+              <Chip active={!bulkTaxEnabled} onClick={() => setBulkTaxEnabled(false)}>消費税を適用しない（解除）</Chip>
             </ChipRow>
             {bulkTaxEnabled && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10, marginBottom: 22 }}>
@@ -2865,7 +3158,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
           </>
         )}
 
-        {(mode === "delete" || mode === "tax" || comboPresets.length > 0) && (
+        {(mode === "delete" || mode === "tax" || mode === "add") && (
           <>
             <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
               {mode === "delete" ? "削除したい日付を選ぶ" : mode === "tax" ? "② 設定したい日付を選ぶ" : `${sitePresets.length > 0 ? "③" : "②"} 日付を選ぶ`}（{selectedDates.length}件選択中）
@@ -2918,27 +3211,27 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
               </p>
             ) : (
               <p style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10 }}>
-                緑っぽい日は入力がある日です。選んだ日付のすべての仕事に、上で選んだ税金設定が一括で反映されます。
+                緑っぽい日は入力がある日です。選んだ日付のすべての仕事に、上で選んだ消費税設定が一括で反映されます。
               </p>
             )}
           </>
         )}
       </div>
 
-      {mode === "add" && comboPresets.length > 0 && (
+      {mode === "add" && (
         <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#1C1F26", borderTop: "1px solid #333846", padding: "12px 16px" }}>
           <div style={{ maxWidth: 480, margin: "0 auto" }}>
             <button
               onClick={apply}
-              disabled={!selectedPreset || selectedDates.length === 0}
+              disabled={!effectivePreset || selectedDates.length === 0}
               style={{
                 width: "100%", border: "none", borderRadius: 12, padding: "14px",
-                background: selectedPreset && selectedDates.length > 0 ? "#F5A623" : "#3A3F4A",
-                color: selectedPreset && selectedDates.length > 0 ? "#1C1F26" : "#6B7280",
-                fontSize: 15, fontWeight: 800, cursor: selectedPreset && selectedDates.length > 0 ? "pointer" : "not-allowed",
+                background: effectivePreset && selectedDates.length > 0 ? "#F5A623" : "#3A3F4A",
+                color: effectivePreset && selectedDates.length > 0 ? "#1C1F26" : "#6B7280",
+                fontSize: 15, fontWeight: 800, cursor: effectivePreset && selectedDates.length > 0 ? "pointer" : "not-allowed",
               }}
             >
-              {selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
+              {!effectivePreset ? "会社と人工を選んでください" : selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
             </button>
           </div>
         </div>
@@ -3005,7 +3298,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
           <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>反映しますか？</div>
           <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>
             選んだ{selectedDatesWithData.length}件の日付のすべての仕事に、
-            {bulkTaxEnabled ? `税率${bulkTaxRateStr || 0}%の税金を適用します。` : "税金の適用を解除します。"}
+            {bulkTaxEnabled ? `税率${bulkTaxRateStr || 0}%の消費税を適用します。` : "消費税の適用を解除します。"}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button onClick={() => setConfirmBulkTax(false)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
@@ -3134,109 +3427,43 @@ function HistoryView({ entries, companies, sitePresets, onBack, onOpenDate }) {
 
 // ------------------- 請求内容確認画面 -------------------
 function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymentStatus, setPaymentStatus, pdfLayout, onOpenDate }) {
-  const rows = useMemo(() => {
+  const period = invoicePeriod(year, month, profile.closingDay);
+  const personRows = useMemo(() => buildPersonRows(entries, period), [entries, period.start, period.end]);
+  const byCompany = useMemo(() => companyTotals(personRows), [personRows]);
+  const companyList = byCompany.map(([c]) => c);
+  const grandTotal = byCompany.reduce((s, [, sm]) => s + sm.total, 0);
+  const grandTaxTotal = byCompany.reduce((s, [, sm]) => s + sm.taxTotal, 0);
+
+  // 明細の一覧(1件=1つの仕事。追加の人もまとめて1件)
+  const jobRows = useMemo(() => {
     const out = [];
     Object.entries(entries)
-      .filter(([k]) => k.startsWith(monthKey(year, month)))
+      .filter(([k]) => inPeriod(k, period))
       .sort(([a], [b]) => a.localeCompare(b))
-      .forEach(([k, jobs]) => {
-        (jobs || []).forEach((j) => {
-          const extra = j.extraPeople || [];
-          const combinedNinku = (j.ninku || 0) + extra.reduce((s, p) => s + (p.ninku || 0), 0);
-          const combinedOvertime = (j.overtimeAmount || 0) + extra.reduce((s, p) => s + (p.overtimeAmount || 0), 0);
-          const mainSplit = splitLegacyTransportExpenses(j.expenses);
-          const combinedTransports = [...(j.transports || []), ...mainSplit.transportLike, ...extra.flatMap((p) => {
-            const s = splitLegacyTransportExpenses(p.expenses);
-            return [...(p.transports || []), ...s.transportLike];
-          })];
-          const combinedHighways = [...(j.highways || []), ...extra.flatMap((p) => p.highways || [])];
-          const combinedExpenses = [
-            ...mainSplit.other.map((e) => ({ ...e, label: j.personName ? `${j.personName}：${e.label}` : e.label })),
-            ...extra.flatMap((p) => splitLegacyTransportExpenses(p.expenses).other.map((e) => ({ ...e, label: p.name ? `${p.name}：${e.label}` : e.label }))),
-          ];
-          const combinedTax = totalTax(j) + extra.reduce((s, p) => s + totalTax(p), 0);
-          out.push({
-            date: k, day: Number(k.split("-")[2]), company: j.company || "-", site: j.site || "",
-            people: [j.personName, ...extra.map((p) => p.name)].filter(Boolean),
-            ninku: combinedNinku, overtime: combinedOvertime,
-            transport: transportsTotal(combinedTransports), transports: combinedTransports,
-            highway: highwaysTotal(combinedHighways), highways: combinedHighways,
-            miscExpense: expensesTotal(combinedExpenses), expenses: combinedExpenses,
-            tax: combinedTax,
-            total: jobTotal(j),
-          });
-        });
-      });
+      .forEach(([k, jobs]) => (jobs || []).forEach((j) => out.push({ date: k, job: j })));
     return out;
-  }, [entries, year, month]);
+  }, [entries, period.start, period.end]);
 
-  const grandTotal = rows.reduce((s, r) => s + r.total, 0);
-  const grandTaxTotal = rows.reduce((s, r) => s + (r.tax || 0), 0);
-  const byCompany = useMemo(() => {
-    const map = {};
-    rows.forEach((r) => { map[r.company] = (map[r.company] || 0) + r.total; });
-    return Object.entries(map);
-  }, [rows]);
-  const companyList = byCompany.map(([c]) => c);
-
-  // 入金済みかどうかの管理(月+会社ごと。会社を分けていない月は「全体」で1つ)
-  const paymentKey = (companyName) => `${year}-${month}-${companyName || "全体"}`;
+  // 入金済みかどうかの管理(月+会社ごと)
+  const paymentKey = (companyName) => `${year}-${month}-${companyName}`;
   const isPaid = (companyName) => !!paymentStatus[paymentKey(companyName)];
   const togglePaid = (companyName) => {
     const key = paymentKey(companyName);
     setPaymentStatus((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  // PDF用: 1行=1人分のデータ(名前・現場名・現場住所を列で分けるため)
-  const personRows = useMemo(() => {
-    const out = [];
-    Object.entries(entries)
-      .filter(([k]) => k.startsWith(monthKey(year, month)))
-      .sort(([a], [b]) => a.localeCompare(b))
-      .forEach(([k, jobs]) => {
-        (jobs || []).forEach((j) => {
-          const day = Number(k.split("-")[2]);
-          const base = { date: k, day, company: j.company || "-", site: j.site || "", siteAddress: j.siteAddress || "" };
-          const mainSplit = splitLegacyTransportExpenses(j.expenses);
-          out.push({
-            ...base, name: j.personName || "",
-            ninku: j.ninku || 0, overtime: j.overtimeAmount || 0,
-            transport: transportsTotal(j.transports) + expensesTotal(mainSplit.transportLike),
-            transports: [...(j.transports || []), ...mainSplit.transportLike.map((e) => ({ id: e.id, memo: e.label, km: "", ratePerKm: "", __legacyAmount: e.amount }))],
-            highway: highwaysTotal(j.highways), highways: j.highways || [],
-            miscExpense: expensesTotal(mainSplit.other), expenses: mainSplit.other,
-            tax: totalTax(j),
-            total: personAmount(j),
-          });
-          (j.extraPeople || []).forEach((p) => {
-            const pSplit = splitLegacyTransportExpenses(p.expenses);
-            out.push({
-              ...base, name: p.name || "",
-              ninku: p.ninku || 0, overtime: p.overtimeAmount || 0,
-              transport: transportsTotal(p.transports) + expensesTotal(pSplit.transportLike),
-              transports: [...(p.transports || []), ...pSplit.transportLike.map((e) => ({ id: e.id, memo: e.label, km: "", ratePerKm: "", __legacyAmount: e.amount }))],
-              highway: highwaysTotal(p.highways), highways: p.highways || [],
-              miscExpense: expensesTotal(pSplit.other), expenses: pSplit.other,
-              tax: totalTax(p),
-              total: personAmount(p),
-            });
-          });
-        });
-      });
-    return out;
-  }, [entries, year, month]);
-
   const [showPdfPreview, setShowPdfPreview] = useState(false);
   const [showProfileEdit, setShowProfileEdit] = useState(false);
-  const [pdfCompanyFilter, setPdfCompanyFilter] = useState("__all__");
+  // 請求書は会社ごとに作るのが基本(インボイスでは宛先が1つ必要)。最初は1社目を選んでおく
+  const [pdfCompanyFilter, setPdfCompanyFilter] = useState(null);
+  const selectedCompany = pdfCompanyFilter || companyList[0] || "__all__";
 
   if (showPdfPreview) {
-    const filteredPersonRows = pdfCompanyFilter === "__all__" ? personRows : personRows.filter((r) => r.company === pdfCompanyFilter);
-    const filteredTotal = filteredPersonRows.reduce((s, r) => s + r.total, 0);
+    const filteredPersonRows = selectedCompany === "__all__" ? personRows : personRows.filter((r) => r.company === selectedCompany);
     return (
       <PdfPreview
-        year={year} month={month} rows={filteredPersonRows} grandTotal={filteredTotal}
-        companyLabel={pdfCompanyFilter !== "__all__" ? pdfCompanyFilter : (companyList.length === 1 ? companyList[0] : "")}
+        year={year} month={month} period={period} rows={filteredPersonRows}
+        companyLabel={selectedCompany !== "__all__" ? selectedCompany : (companyList.length === 1 ? companyList[0] : "")}
         profile={profile}
         pdfLayout={pdfLayout}
         onBack={() => setShowPdfPreview(false)}
@@ -3248,130 +3475,117 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
     return <ProfileEditView profile={profile} setProfile={setProfile} onBack={() => setShowProfileEdit(false)} />;
   }
 
+  const smallLine = { color: "#6B7280", fontSize: 11 };
 
   return (
     <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <FileText size={18} color="#F5A623" />
-            <div style={{ color: "#fff", fontSize: 17, fontWeight: 800 }}>{year}年{month}月 請求内容の確認</div>
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <FileText size={18} color="#F5A623" />
+              <div style={{ color: "#fff", fontSize: 17, fontWeight: 800 }}>{year}年{month}月分の請求</div>
+            </div>
+            <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2 }}>期間：{period.label}（締め日：{profile.closingDay || "末日"}）</div>
           </div>
         </div>
 
-        {rows.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "40px 0", color: "#5A5F6B" }}>この月の入力はまだありません</div>
+        {personRows.length === 0 ? (
+          <div style={{ textAlign: "center", padding: "40px 0", color: "#5A5F6B" }}>この期間の入力はまだありません</div>
         ) : (
           <>
-            <div style={{ background: "linear-gradient(135deg,#F5A623,#E8871E)", borderRadius: 14, padding: "16px 18px", marginBottom: byCompany.length > 1 ? 10 : 16 }}>
+            <div style={{ background: "linear-gradient(135deg,#F5A623,#E8871E)", borderRadius: 14, padding: "16px 18px", marginBottom: 12 }}>
               <div style={{ color: "#3A2A08", fontSize: 12, fontWeight: 700 }}>請求合計</div>
               <div style={{ color: "#1C1F26", fontSize: 28, fontWeight: 800 }}>{yen(grandTotal)}</div>
-              {grandTaxTotal > 0 && <div style={{ color: "#3A2A08", fontSize: 12, marginTop: 4 }}>うち税金合計 {yen(grandTaxTotal)}</div>}
+              {grandTaxTotal > 0 && <div style={{ color: "#3A2A08", fontSize: 12, marginTop: 4 }}>うち消費税 {yen(grandTaxTotal)}</div>}
             </div>
-            {byCompany.length === 1 && (
+
+            {/* 請求書を作る(一番よく使うので上に置く) */}
+            <div style={{ background: "#242832", border: "1px solid #F5A623", borderRadius: 14, padding: 14, marginBottom: 12 }}>
+              {companyList.length > 1 && (
+                <>
+                  <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>どの会社の請求書を作る？</div>
+                  <ChipRow>
+                    {companyList.map((c) => (
+                      <Chip key={c} active={selectedCompany === c} onClick={() => setPdfCompanyFilter(c)}>{c}</Chip>
+                    ))}
+                    <Chip active={selectedCompany === "__all__"} onClick={() => setPdfCompanyFilter("__all__")}>全部まとめて</Chip>
+                  </ChipRow>
+                  {selectedCompany === "__all__" && (
+                    <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 8, lineHeight: 1.5 }}>※ 請求書は会社ごとに作るのが基本です。まとめると自分の控え用になります。</div>
+                  )}
+                </>
+              )}
               <button
-                onClick={() => togglePaid(byCompany[0][0])}
-                style={{
-                  width: "100%", marginBottom: 16, borderRadius: 10, padding: "10px",
-                  background: isPaid(byCompany[0][0]) ? "rgba(143,209,158,0.15)" : "#242832",
-                  border: isPaid(byCompany[0][0]) ? "1px solid #8FD19E" : "1px solid #333846",
-                  color: isPaid(byCompany[0][0]) ? "#8FD19E" : "#8A8F9C",
-                  fontSize: 13, fontWeight: 700, cursor: "pointer",
-                  display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-                }}
+                onClick={() => setShowPdfPreview(true)}
+                style={{ marginTop: companyList.length > 1 ? 12 : 0, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 12, padding: "14px", color: "#1C1F26", fontSize: 15, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}
               >
-                {isPaid(byCompany[0][0]) ? "✓ 入金済み" : "入金済みにする"}
+                <FileText size={17} />{selectedCompany === "__all__" ? "まとめた請求書を作る" : `${selectedCompany} の請求書を作る`}
               </button>
-            )}
-            {byCompany.length > 1 && (
-              <div style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 14, marginBottom: 16 }}>
-                <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>会社別 小計・入金状況</div>
-                {byCompany.map(([c, t]) => (
-                  <div key={c} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span style={{ color: "#C7CBD4", fontSize: 13 }}>{c}</span>
-                      {isPaid(c) && <span style={{ color: "#8FD19E", fontSize: 10, fontWeight: 800, border: "1px solid #8FD19E", borderRadius: 5, padding: "1px 5px" }}>入金済</span>}
+              <button
+                onClick={() => setShowProfileEdit(true)}
+                style={{ marginTop: 8, width: "100%", background: "none", border: "none", padding: "6px", color: "#8A8F9C", fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, cursor: "pointer" }}
+              >
+                <Pencil size={12} />発行者名・振込先・登録番号・締め日の設定
+              </button>
+            </div>
+
+            <div style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 14, marginBottom: 16 }}>
+              <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>会社ごとの請求額・入金</div>
+              {byCompany.map(([c, sm]) => (
+                <div key={c} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ color: "#C7CBD4", fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
+                      {isPaid(c) && <span style={{ color: "#8FD19E", fontSize: 10, fontWeight: 800, border: "1px solid #8FD19E", borderRadius: 5, padding: "1px 5px", flexShrink: 0 }}>入金済</span>}
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>{yen(t)}</span>
-                      <button
-                        onClick={() => togglePaid(c)}
-                        style={{
-                          background: isPaid(c) ? "#8FD19E" : "#333846", border: "none", borderRadius: 6,
-                          color: isPaid(c) ? "#1C1F26" : "#C7CBD4", fontSize: 10, fontWeight: 700, padding: "4px 8px", cursor: "pointer",
-                        }}
-                      >
-                        {isPaid(c) ? "取消" : "入金済にする"}
-                      </button>
-                    </div>
+                    {sm.taxTotal > 0 && <div style={smallLine}>うち消費税 {yen(sm.taxTotal)}</div>}
                   </div>
-                ))}
-              </div>
-            )}
-            <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>明細（{rows.length}件）</div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {rows.map((r, i) => (
-                <button
-                  key={i}
-                  onClick={() => onOpenDate(r.date)}
-                  style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}
-                >
-                  <div>
-                    <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>
-                      {month}月{r.day}日　{r.company}{r.site ? `　${r.site}` : ""}
-                    </div>
-                    {r.people && r.people.length > 0 && (
-                      <div style={{ color: "#8A8F9C", fontSize: 11 }}>{r.people.join("・")}</div>
-                    )}
-                    <div style={{ color: "#6B7280", fontSize: 11 }}>人工{yen(r.ninku)} ／ 残業{yen(r.overtime)}{r.tax > 0 ? ` ／ 税金${yen(r.tax)}` : ""}</div>
-                    {r.transports && r.transports.length > 0 && (
-                      <div style={{ color: "#6B7280", fontSize: 11 }}>
-                        燃料費：{r.transports.map((t) => `${t.memo || "移動"}${yen(transportItemTotal(t))}`).join(" ／ ")}
-                      </div>
-                    )}
-                    {r.highways && r.highways.length > 0 && (
-                      <div style={{ color: "#6B7280", fontSize: 11 }}>
-                        高速代：{r.highways.map((h) => `${h.fromIC ? `${h.fromIC}IC〜${h.toIC}IC` : "高速代"}${yen(highwayItemTotal(h))}`).join(" ／ ")}
-                      </div>
-                    )}
-                    {r.expenses && r.expenses.length > 0 && (
-                      <div style={{ color: "#6B7280", fontSize: 11 }}>
-                        諸経費：{r.expenses.map((e) => `${e.label}${yen(e.amount)}`).join(" ／ ")}
-                      </div>
-                    )}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <span style={{ color: "#fff", fontSize: 14, fontWeight: 700 }}>{yen(sm.total)}</span>
+                    <button
+                      onClick={() => togglePaid(c)}
+                      style={{
+                        background: isPaid(c) ? "#8FD19E" : "#333846", border: "none", borderRadius: 6,
+                        color: isPaid(c) ? "#1C1F26" : "#C7CBD4", fontSize: 11, fontWeight: 700, padding: "6px 9px", cursor: "pointer",
+                      }}
+                    >
+                      {isPaid(c) ? "取消" : "入金済にする"}
+                    </button>
                   </div>
-                  <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{yen(r.total)}</div>
-                </button>
+                </div>
               ))}
+            </div>
+
+            <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>明細（{jobRows.length}件）</div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {jobRows.map(({ date, job: j }, i) => {
+                const pt = [j, ...(j.extraPeople || [])].map(personParts).reduce((a, b) => ({ ninku: a.ninku + b.ninku, overtime: a.overtime + b.overtime, transport: a.transport + b.transport, highway: a.highway + b.highway, expense: a.expense + b.expense }));
+                const people = [j.personName, ...(j.extraPeople || []).map((p) => p.name)].filter(Boolean);
+                return (
+                  <button
+                    key={i}
+                    onClick={() => onOpenDate(date)}
+                    style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, cursor: "pointer" }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>
+                        {dateLabelOf(date)}　{j.company || "（会社未設定）"}{j.site ? `　${j.site}` : ""}
+                      </div>
+                      {people.length > 0 && <div style={{ color: "#8A8F9C", fontSize: 11 }}>{people.join("・")}{(j.extraPeople || []).length > 0 ? `（${(j.extraPeople || []).length + 1}人）` : ""}</div>}
+                      <div style={smallLine}>人工{yen(pt.ninku)}{pt.overtime > 0 ? ` ／ 残業${yen(pt.overtime)}` : ""}{pt.transport > 0 ? ` ／ 燃料費${yen(pt.transport)}` : ""}{pt.highway > 0 ? ` ／ 高速代${yen(pt.highway)}` : ""}{pt.expense > 0 ? ` ／ 諸経費${yen(pt.expense)}` : ""}</div>
+                    </div>
+                    <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>{yen(jobTotal(j))}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
+              ※ 明細の金額は消費税込みの目安です。請求書では、インボイス制度のルールに合わせて会社ごとに消費税をまとめて計算します（1円未満切り捨て）。
             </div>
           </>
         )}
-
-        {companyList.length > 1 && (
-          <div style={{ marginTop: 20 }}>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>請求書を作る会社を選ぶ</div>
-            <ChipRow>
-              <Chip active={pdfCompanyFilter === "__all__"} onClick={() => setPdfCompanyFilter("__all__")}>全部まとめて</Chip>
-              {companyList.map((c) => (
-                <Chip key={c} active={pdfCompanyFilter === c} onClick={() => setPdfCompanyFilter(c)}>{c}のみ</Chip>
-              ))}
-            </ChipRow>
-          </div>
-        )}
-
-        <button
-          onClick={() => setShowPdfPreview(true)}
-          style={{ marginTop: 20, width: "100%", background: "#242832", border: "1px solid #F5A623", borderRadius: 12, padding: "13px", color: "#F5A623", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}
-        >
-          <FileText size={16} />請求書のプレビューを見る
-        </button>
-        <button
-          onClick={() => setShowProfileEdit(true)}
-          style={{ marginTop: 10, width: "100%", background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: "12px", color: "#C7CBD4", fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}
-        >
-          <Pencil size={14} />発行者名・振込先を設定する
-        </button>
       </div>
     </div>
   );
@@ -3670,7 +3884,7 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial }) {
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [showLegal, setShowLegal] = useState(false);
@@ -3720,11 +3934,11 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
           <Chip active={askAddRelations} onClick={() => setAskAddRelations((v) => !v)}>確認を出す{askAddRelations ? "✓" : ""}</Chip>
         </Section>
 
-        <Section label="全てに税金を反映させる">
+        <Section label="いつも消費税をかける">
           <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
-            ONにすると、新しく入力する仕事すべてに、毎回ボタンを押さなくても自動で税金がかかるようになります（人工・残業代・諸経費が対象）。すでに入力済みの仕事には影響しません。
+            ONにすると、新しく入力する仕事すべてに、毎回ボタンを押さなくても自動で消費税がかかるようになります（どの項目にかけるかは下で選べます）。すでに入力済みの仕事には影響しません。
           </div>
-          <Chip active={alwaysTaxEnabled} onClick={() => setAlwaysTaxEnabled((v) => !v)}>常に税金を適用する{alwaysTaxEnabled ? "✓" : ""}</Chip>
+          <Chip active={alwaysTaxEnabled} onClick={() => setAlwaysTaxEnabled((v) => !v)}>常に消費税をかける{alwaysTaxEnabled ? "✓" : ""}</Chip>
           {alwaysTaxEnabled && (
             <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10 }}>
               <input
@@ -3739,6 +3953,20 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
               <span style={{ color: "#8A8F9C", fontSize: 12 }}>%</span>
             </div>
           )}
+        </Section>
+
+        <Section label="消費税をかける項目">
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            「消費税をかける」をONにした仕事で、どの項目に消費税をかけるかを選びます。高速代や電車代などを領収書の金額どおりに「立替」として請求する時は、消費税をのせないのが一般的です（初期設定は燃料費・高速代が対象外）。距離×単価で計算した燃料費を料金として請求する時など、取引先と決めた方法に合わせてください。
+          </div>
+          <ChipRow>
+            {Object.keys(TAX_CAT_LABELS).map((k) => (
+              <Chip key={k} active={!!taxCats[k]} onClick={() => setTaxCats((prev) => ({ ...prev, [k]: !prev[k] }))}>{TAX_CAT_LABELS[k]}{taxCats[k] ? "✓" : ""}</Chip>
+            ))}
+          </ChipRow>
+          <div style={{ color: "#6B7280", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
+            請求書の消費税は、インボイス制度のルールどおり、1枚の請求書ごとに税率ごとにまとめて計算し、1円未満は切り捨てます。
+          </div>
         </Section>
 
         <Section label="請求書（PDF）の向き">
@@ -3780,6 +4008,10 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             {pwMsg && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{pwMsg}</div>}
           </Section>
         )}
+
+        <Section label="使い方の案内">
+          <Chip active={false} onClick={onShowTutorial}>はじめの案内をもう一度見る</Chip>
+        </Section>
 
         <Section label="規約・使い方">
           <button
@@ -3846,7 +4078,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>発行者名・振込先の設定</div>
+          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>請求書の設定</div>
         </div>
         <p style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 20, lineHeight: 1.6 }}>
           ここで登録しておくと、請求書のプレビューを開いた時に自動で入力された状態になります。プレビュー画面でも個別に修正できます。
@@ -3856,8 +4088,14 @@ function ProfileEditView({ profile, setProfile, onBack }) {
           <ManualInput placeholder="例: 山田太郎" value={issuerName} onChange={setIssuerName} />
         </Section>
 
-        <Section label="登録番号（Tから始まる番号・任意）">
+        <Section label="登録番号（インボイス）">
           <ManualInput placeholder="例: T1234567890123" value={invoiceNumber} onChange={setInvoiceNumber} />
+          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6, lineHeight: 1.6 }}>
+            インボイス（適格請求書発行事業者）の登録をしている人は、T＋13桁の番号を入れてください。入れると請求書に「登録番号」として載ります。登録していない人は空のままで大丈夫です。
+          </div>
+          {invoiceNumber.trim() && !/^T\d{13}$/.test(invoiceNumber.trim().replace(/[\s-]/g, "")) && (
+            <div style={{ color: "#F5C26B", fontSize: 11, marginTop: 6 }}>※ 「T」と数字13桁の形になっているか確認してください</div>
+          )}
         </Section>
 
         <Section label="締め日">
@@ -3872,7 +4110,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
             onChange={setClosingDay}
           />
           <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6 }}>
-            発行日プレビューの日付が、選んだ締め日で自動的に入るようになります
+            20日締めなら「前月21日〜当月20日」の分が、その月の請求になります。カレンダーの合計と請求書の期間も、この締め日に合わせて変わります。
           </div>
         </Section>
 
@@ -3898,7 +4136,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
 }
 
 // ------------------- PDF横表示テーブル(日付が横、項目が縦) -------------------
-function PdfTableLandscape({ editableRows, updateRow, printFieldStyle, displayTotal }) {
+function PdfTableLandscape({ editableRows, updateRow, printFieldStyle, summary }) {
   const labelStyle = { border: "1px solid #ccc", padding: "5px 7px", background: "#EDEDED", fontWeight: 700, fontSize: 10, whiteSpace: "nowrap", verticalAlign: "top" };
   const cellStyle = { border: "1px solid #ccc", padding: 2, verticalAlign: "top" };
 
@@ -3916,7 +4154,7 @@ function PdfTableLandscape({ editableRows, updateRow, printFieldStyle, displayTo
         <div key={chunkIdx} className="pdf-page-break">
         <table
           className="pdf-chunk"
-          style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse", fontSize: 9, marginBottom: 16 }}
+          style={{ width: "100%", minWidth: 640, tableLayout: "fixed", borderCollapse: "collapse", fontSize: 9, marginBottom: 16 }}
         >
           <colgroup>
             <col style={{ width: `${labelColWidth}%` }} />
@@ -4001,20 +4239,14 @@ function PdfTableLandscape({ editableRows, updateRow, printFieldStyle, displayTo
               ))}
             </tr>
             <tr>
-              <td style={labelStyle}>税金</td>
+              <td style={{ ...labelStyle, background: "#F5F5F5" }}>金額(税抜)</td>
               {chunk.map(({ r, idx }) => (
-                <td key={idx} style={{ ...cellStyle, textAlign: "right" }}><AutoGrowInput value={String(r.tax)} onChange={(v) => updateRow(idx, "tax", v)} style={{ ...printFieldStyle, textAlign: "right" }} /></td>
-              ))}
-            </tr>
-            <tr>
-              <td style={{ ...labelStyle, background: "#F5F5F5" }}>金額</td>
-              {chunk.map(({ r, idx }) => (
-                <td key={idx} style={{ ...cellStyle, textAlign: "right" }}><AutoGrowInput value={String(r.total)} onChange={(v) => updateRow(idx, "total", v)} style={{ ...printFieldStyle, textAlign: "right", fontWeight: 700 }} /></td>
+                <td key={idx} style={{ ...cellStyle, textAlign: "right", fontWeight: 700, fontSize: 11, padding: "4px 5px" }}>{yen(r.total)}{r.taxRate > 0 ? <div style={{ fontSize: 8, color: "#666", fontWeight: 400 }}>{r.taxRate}%対象</div> : null}</td>
               ))}
             </tr>
             {chunkIdx === chunks.length - 1 && (
               <tr>
-                <td colSpan={chunk.length + 1} style={{ ...labelStyle, textAlign: "right", background: "#F5F5F5" }}>合計 {yen(displayTotal)}</td>
+                <td colSpan={chunk.length + 1} style={{ ...labelStyle, textAlign: "right", background: "#F5F5F5" }}>明細合計（税抜） {yen(summary.subtotal)}</td>
               </tr>
             )}
           </tbody>
@@ -4025,10 +4257,8 @@ function PdfTableLandscape({ editableRows, updateRow, printFieldStyle, displayTo
   );
 }
 
-function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfLayout, onBack }) {
-  const lastDay = new Date(year, month, 0).getDate(); // その月の最終日
-  const closingDay = profile?.closingDay || "末日";
-  const resolvedDay = closingDay === "末日" ? lastDay : Math.min(Number(String(closingDay).replace(/[^0-9]/g, "")) || lastDay, lastDay);
+function PdfPreview({ year, month, period, rows, companyLabel, profile, pdfLayout, onBack }) {
+  const resolvedDay = Number(period.end.split("-")[2]); // 締め日(=請求期間の最終日)
   const [issuer, setIssuer] = useState(profile?.issuerName || "");
   const [invoiceNumber, setInvoiceNumber] = useState(profile?.invoiceNumber || "");
   const [clientName, setClientName] = useState(companyLabel || "");
@@ -4039,7 +4269,7 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
   const [editableRows, setEditableRows] = useState(
     rows.map((r) => ({
       ...r,
-      dateLabel: `${month}月${r.day}日`,
+      dateLabel: dateLabelOf(r.date),
       nameLabel: r.name || "",
       siteLabel: r.site || "",
       addressLabel: r.siteAddress || "",
@@ -4049,12 +4279,17 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
   const updateRow = (idx, field, value) => {
     setEditableRows((prev) => {
       const next = [...prev];
-      next[idx] = { ...next[idx], [field]: ["total", "ninku", "overtime", "transport", "highway", "tax"].includes(field) ? Number(value.replace(/[^0-9]/g, "") || 0) : value };
+      const isNum = ["ninku", "overtime", "transport", "highway", "miscExpense"].includes(field);
+      const row = { ...next[idx], [field]: isNum ? Number(value.replace(/[^0-9]/g, "") || 0) : value };
+      if (isNum) row.total = Number(row.ninku || 0) + Number(row.overtime || 0) + Number(row.transport || 0) + Number(row.highway || 0) + Number(row.miscExpense || 0);
+      next[idx] = row;
       return next;
     });
   };
 
-  const displayTotal = editableRows.reduce((s, r) => s + Number(r.total || 0), 0);
+  const summary = calcInvoiceSummary(editableRows);
+  const displayTotal = summary.total;
+  const periodText = `${year}年${month}月分（${period.label}）`;
 
   const printFieldStyle = { border: "none", borderBottom: "1px dashed #ccc", background: "transparent", fontSize: 11, padding: "2px 3px", width: "100%", boxSizing: "border-box", color: "#000", minWidth: 0 };
 
@@ -4070,9 +4305,10 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
     setPdfError("");
     try {
       const doc = await generateInvoicePdf({
-        year, month, editableRows, issuer, invoiceNumber, clientName, issueDate, bankInfo, note, displayTotal, pdfLayout,
+        year, month, editableRows, issuer, invoiceNumber, clientName, issueDate, bankInfo, note, summary, periodText, pdfLayout,
       });
-      const fileName = `請求書_${year}年${month}月.pdf`;
+      const safe = (t) => String(t || "").replace(/[\\/:*?"<>|#&'%]/g, "").replace(/\s+/g, " ").trim();
+      const fileName = `請求書_${safe(clientName) || "まとめ"}_${year}年${month}月分.pdf`;
       const blob = doc.output("blob");
       const url = URL.createObjectURL(blob);
       setPdfFile(new File([blob], fileName, { type: "application/pdf" }));
@@ -4080,7 +4316,7 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
       setPdfPreviewUrl(url); // ここで確認画面を開く(まだ送らない)
     } catch (e) {
       console.error(e);
-      setPdfError("PDFの作成に失敗しました。電波の良いところでもう一度お試しください。");
+      setPdfError("PDFの作成に失敗しました。もう一度お試しください。");
     } finally {
       setPdfGenerating(false);
     }
@@ -4107,7 +4343,9 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
         const a = document.createElement("a");
         a.href = pdfPreviewUrl;
         a.download = pdfFileName;
+        document.body.appendChild(a);
         a.click();
+        document.body.removeChild(a);
       }
     } catch (e) {
       console.error(e);
@@ -4136,9 +4374,14 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
       {pdfError && (
         <p className="no-print" style={{ color: "#FF9B9B", fontSize: 12, textAlign: "center", padding: "8px 16px 0" }}>{pdfError}</p>
       )}
-      <p className="no-print" style={{ color: "#C7CBD4", fontSize: 11, textAlign: "center", padding: "8px 16px 0" }}>
-        下の白い紙面が実際の印刷イメージです。文字はタップして直接修正できます。
+      <p className="no-print" style={{ color: "#C7CBD4", fontSize: 11, textAlign: "center", padding: "8px 16px 0", lineHeight: 1.6 }}>
+        下の白い紙面が実際の印刷イメージです。文字はタップして直接修正できます。<br />明細の表は横にスクロールして見られます。
       </p>
+      {summary.taxTotal > 0 && !invoiceNumber.trim() && (
+        <p className="no-print" style={{ color: "#F5C26B", fontSize: 11, textAlign: "center", padding: "6px 16px 0", lineHeight: 1.6 }}>
+          ※ 登録番号が空です。インボイス（適格請求書）として出す場合は、T＋13桁の登録番号を入れてください。
+        </p>
+      )}
 
       {/* 印刷イメージ(紙面) */}
       <div className="pdf-paper" style={{ background: "#fff", color: "#000", maxWidth: 780, margin: "16px auto", padding: "28px 32px", fontFamily: "'Hiragino Sans','Zen Kaku Gothic New',sans-serif", boxShadow: "0 4px 20px rgba(0,0,0,0.3)" }}>
@@ -4157,13 +4400,16 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
               <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="発行者名（自分の名前）" style={{ ...printFieldStyle, textAlign: "right" }} />
             </div>
             <div style={{ marginTop: 6 }}>
-              <input value={invoiceNumber} onChange={(e) => setInvoiceNumber(e.target.value)} placeholder="登録番号（任意）" style={{ ...printFieldStyle, textAlign: "right", fontSize: 10, color: "#555" }} />
+              <div style={{ display: "flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
+                <span style={{ fontSize: 10, color: "#555", whiteSpace: "nowrap" }}>登録番号</span>
+                <input value={invoiceNumber} onChange={(e) => setInvoiceNumber(e.target.value)} placeholder="T0000000000000" style={{ ...printFieldStyle, textAlign: "right", fontSize: 10, color: "#555" }} />
+              </div>
             </div>
           </div>
         </div>
 
         <div style={{ background: "#F5F5F5", border: "1px solid #ddd", borderRadius: 6, padding: "10px 14px", marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 12, fontWeight: 700 }}>{year}年{month}月分 ご請求額</span>
+          <span style={{ fontSize: 12, fontWeight: 700 }}>{periodText} ご請求額（税込）</span>
           <span style={{ fontSize: 18, fontWeight: 800 }}>{yen(displayTotal)}</span>
         </div>
 
@@ -4172,16 +4418,9 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
           style={pdfLayout === "landscape" ? { minHeight: "186mm", boxSizing: "border-box" } : undefined}
         >
           <div style={{ border: "1px solid #ddd", borderRadius: 6, padding: "10px 14px", marginBottom: 16 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: "#555", marginBottom: 6 }}>内訳（合計）</div>
-            {[
-              ["人工合計一式", editableRows.reduce((s, r) => s + Number(r.ninku || 0), 0)],
-              ["残業代合計一式", editableRows.reduce((s, r) => s + Number(r.overtime || 0), 0)],
-              ["燃料費合計一式", editableRows.reduce((s, r) => s + Number(r.transport || 0), 0)],
-              ["高速代合計一式", editableRows.reduce((s, r) => s + Number(r.highway || 0), 0)],
-              ["諸経費合計一式", editableRows.reduce((s, r) => s + Number(r.miscExpense || 0), 0)],
-              ["税金合計一式", editableRows.reduce((s, r) => s + Number(r.tax || 0), 0)],
-            ].map(([label, sum], i, arr) => (
-              <div key={label} style={{ display: "flex", justifyContent: "space-between", padding: "5px 0", fontSize: 11, borderBottom: i < arr.length - 1 ? "1px solid #eee" : "none" }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "#555", marginBottom: 6 }}>内訳</div>
+            {invoiceSummaryLines(editableRows, summary).map(([label, sum, strong], i, arr) => (
+              <div key={label} style={{ display: "flex", justifyContent: "space-between", padding: "5px 0", fontSize: 11, fontWeight: strong ? 800 : 400, borderBottom: i < arr.length - 1 ? "1px solid #eee" : "none", borderTop: strong ? "1px solid #999" : "none" }}>
                 <span style={{ color: "#333" }}>{label}</span>
                 <span style={{ fontWeight: 700 }}>{yen(sum)}</span>
               </div>
@@ -4189,10 +4428,11 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
           </div>
         </div>
 
+        <div className="pdf-table-scroll" style={{ overflowX: "auto", marginBottom: 16 }}>
         {pdfLayout === "landscape" ? (
-          <PdfTableLandscape editableRows={editableRows} updateRow={updateRow} printFieldStyle={printFieldStyle} displayTotal={displayTotal} />
+          <PdfTableLandscape editableRows={editableRows} updateRow={updateRow} printFieldStyle={printFieldStyle} summary={summary} />
         ) : (
-        <table style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse", fontSize: 9, marginBottom: 16 }}>
+        <table style={{ width: "100%", minWidth: 700, tableLayout: "fixed", borderCollapse: "collapse", fontSize: 9 }}>
           <colgroup>
             <col style={{ width: "7%" }} />
             <col style={{ width: "6%" }} />
@@ -4202,7 +4442,6 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
             <col style={{ width: "8%" }} />
             <col style={{ width: "11%" }} />
             <col style={{ width: "11%" }} />
-            <col style={{ width: "8%" }} />
             <col style={{ width: "9%" }} />
             <col style={{ width: "10%" }} />
           </colgroup>
@@ -4217,8 +4456,7 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
               <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>燃料費</th>
               <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>高速代</th>
               <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>諸経費</th>
-              <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>税金</th>
-              <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>金額</th>
+              <th style={{ border: "1px solid #ccc", padding: "5px 3px", textAlign: "right" }}>金額（税抜）</th>
             </tr>
           </thead>
           <tbody>
@@ -4260,19 +4498,19 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
                     </div>
                   )}
                 </td>
-                <td style={{ border: "1px solid #ccc", padding: 2, wordBreak: "break-word" }}><AutoGrowInput value={String(r.tax)} onChange={(v) => updateRow(i, "tax", v)} style={{ ...printFieldStyle, textAlign: "right" }} /></td>
-                <td style={{ border: "1px solid #ccc", padding: 2, wordBreak: "break-word" }}><AutoGrowInput value={String(r.total)} onChange={(v) => updateRow(i, "total", v)} style={{ ...printFieldStyle, textAlign: "right", fontWeight: 700 }} /></td>
+                <td style={{ border: "1px solid #ccc", padding: "4px 5px", textAlign: "right", fontWeight: 700, fontSize: 11 }}>{yen(r.total)}{r.taxRate > 0 ? <div style={{ fontSize: 8, color: "#666", fontWeight: 400 }}>{r.taxRate}%対象</div> : null}</td>
               </tr>
             ))}
           </tbody>
           <tfoot>
             <tr>
-              <td colSpan={10} style={{ border: "1px solid #ccc", padding: "6px 8px", textAlign: "right", fontWeight: 800, background: "#F5F5F5" }}>合計</td>
-              <td style={{ border: "1px solid #ccc", padding: "6px 8px", textAlign: "right", fontWeight: 800, background: "#F5F5F5" }}>{yen(displayTotal)}</td>
+              <td colSpan={9} style={{ border: "1px solid #ccc", padding: "6px 8px", textAlign: "right", fontWeight: 800, background: "#F5F5F5" }}>明細合計（税抜）</td>
+              <td style={{ border: "1px solid #ccc", padding: "6px 8px", textAlign: "right", fontWeight: 800, background: "#F5F5F5" }}>{yen(summary.subtotal)}</td>
             </tr>
           </tfoot>
         </table>
         )}
+        </div>
 
         <div style={{ marginBottom: 14 }}>
           <div style={{ fontSize: 10, color: "#777", marginBottom: 4 }}>振込先</div>
@@ -4281,7 +4519,7 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
 
         <div>
           <div style={{ fontSize: 10, color: "#777", marginBottom: 4 }}>備考</div>
-          <textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="振込先など" style={{ ...printFieldStyle, minHeight: 50, resize: "vertical", borderBottom: "1px solid #ccc" }} />
+          <textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="お支払期限など" style={{ ...printFieldStyle, minHeight: 50, resize: "vertical", borderBottom: "1px solid #ccc" }} />
         </div>
       </div>
 
@@ -4298,6 +4536,8 @@ function PdfPreview({ year, month, rows, grandTotal, companyLabel, profile, pdfL
           .pdf-chunk td { vertical-align: top !important; }
           .pdf-chunk thead { display: table-header-group; }
           .no-print { display: none !important; }
+          .pdf-table-scroll { overflow: visible !important; }
+          .pdf-table-scroll table { min-width: 0 !important; }
           input, textarea { border-bottom: none !important; }
         }
       `}</style>
@@ -4359,7 +4599,7 @@ function Section({ label, children, collapsible = false }) {
             aria-label={open ? "この枠を閉じる" : "この枠を開く"}
             style={{ background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" }}
           >
-            {open ? <ChevronDown size={18} color="#8A8F9C" /> : <ChevronUp size={18} color="#F5A623" />}
+            {open ? <ChevronUp size={18} color="#8A8F9C" /> : <ChevronDown size={18} color="#F5A623" />}
           </button>
         )}
       </div>
@@ -4551,7 +4791,120 @@ function LegalView({ onBack, startTab }) {
   );
 }
 
-function SyncConflictScreen({ onChoose }) {
+// ------------------- iPhoneのカレンダーに入れる(.ics) -------------------
+const icsEscape = (t) => String(t || "").replace(/\\/g, "\\\\").replace(/;/g, "\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+const icsFold = (line) => {
+  const out = [];
+  let rest = line;
+  while (rest.length > 60) { out.push(rest.slice(0, 60)); rest = " " + rest.slice(60); }
+  out.push(rest);
+  return out.join("\r\n");
+};
+function buildIcs(items, { startHour, hours, alarmMin }) {
+  const now = new Date();
+  const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}00Z`;
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//genbacho//JP", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:現場帳"];
+  items.forEach(({ date, idx, job }) => {
+    const d = date.replace(/-/g, "");
+    const endH = Math.min(23, startHour + hours);
+    const desc = [
+      job.contactName || job.contactPhone ? `担当：${job.contactName || ""} ${job.contactPhone || ""}`.trim() : "",
+      job.memo ? `内容：${job.memo}` : "",
+      "現場帳から追加",
+    ].filter(Boolean).join("\n");
+    lines.push("BEGIN:VEVENT");
+    lines.push(`UID:genbacho-${d}-${idx}-${encodeURIComponent((job.company || "") + (job.site || "")).slice(0, 40)}@genbacho`);
+    lines.push(`DTSTAMP:${stamp}`);
+    lines.push(`DTSTART:${d}T${pad(startHour)}0000`);
+    lines.push(`DTEND:${d}T${pad(endH)}0000`);
+    lines.push(icsFold(`SUMMARY:${icsEscape([job.company, job.site].filter(Boolean).join(" ") || "現場")}`));
+    if (job.siteAddress) lines.push(icsFold(`LOCATION:${icsEscape(job.siteAddress)}`));
+    lines.push(icsFold(`DESCRIPTION:${icsEscape(desc)}`));
+    if (alarmMin > 0) {
+      lines.push("BEGIN:VALARM", "ACTION:DISPLAY", icsFold(`DESCRIPTION:${icsEscape(job.company || "現場")}`), `TRIGGER:-PT${alarmMin}M`, "END:VALARM");
+    }
+    lines.push("END:VEVENT");
+  });
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+
+function IcsExportModal({ items, title, onClose }) {
+  const [startHour, setStartHour] = useState(8);
+  const [alarmMin, setAlarmMin] = useState(60);
+  const [done, setDone] = useState(false);
+  const download = () => {
+    const ics = buildIcs(items, { startHour, hours: 9, alarmMin });
+    const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "genbacho.ics";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setDone(true);
+  };
+  return (
+    <Modal onClose={onClose}>
+      <div style={{ color: "#fff", fontSize: 15, fontWeight: 800, marginBottom: 4 }}>iPhoneのカレンダーに入れる</div>
+      <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 12 }}>{title}（{items.length}件）</div>
+      <div style={{ color: "#C7CBD4", fontSize: 12, lineHeight: 1.7, marginBottom: 12 }}>
+        iPhoneの「カレンダー」に予定として入れると、ロック画面のウィジェットや通知でその日の現場が見られます。
+      </div>
+      <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>開始の時刻</div>
+      <ChipRow>
+        {[6, 7, 8, 9].map((h) => <Chip key={h} active={startHour === h} onClick={() => setStartHour(h)}>{h}:00</Chip>)}
+      </ChipRow>
+      <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>通知（ロック画面に出ます）</div>
+      <ChipRow>
+        {[[0, "なし"], [30, "30分前"], [60, "1時間前"], [120, "2時間前"], [600, "前日の夜"]].map(([v, l]) => <Chip key={v} active={alarmMin === v} onClick={() => setAlarmMin(v)}>{l}</Chip>)}
+      </ChipRow>
+      <button onClick={download} disabled={items.length === 0} style={{ ...modalBtnStyle, marginTop: 16, opacity: items.length === 0 ? 0.5 : 1 }}>カレンダー用のファイルを開く</button>
+      {done && (
+        <div style={{ color: "#8FD19E", fontSize: 12, marginTop: 10, lineHeight: 1.7 }}>
+          画面に「カレンダーに追加」が出たら、追加を押してください。出ない時は、ホーム画面のアイコンではなくSafariで現場帳を開いてもう一度試してください。
+          <br />※ 同じ予定を何回も入れると、カレンダーに重なって入ります。
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+// ------------------- はじめての人向けの案内 -------------------
+const TUTORIAL_STEPS = [
+  { t: "現場帳へようこそ", b: "カレンダーに仕事を入れていくだけで、月末にワンタップで請求書（PDF）が作れるアプリです。まずは使い方を30秒で見ていきましょう。" },
+  { t: "① 日付をタップして仕事を入れる", b: "カレンダーの日付をタップ →「入力する」→「仕事を追加する」で、会社・現場名・人工などを入れて保存します。一度入れた会社や金額はボタンとして覚えるので、次からはタップだけで入ります。" },
+  { t: "② 毎日同じ現場ならまとめて", b: "同じ会社・同じ人工が続く時は、カレンダー下の「まとめて予定を編集する」で、何日分もまとめて入れられます。よく使う組み合わせは「ワンタップ登録」しておくと1回のタップで入ります。" },
+  { t: "③ 月末は合計をタップして請求書", b: "上のオレンジの「今月の合計」をタップすると、会社ごとの請求額が出ます。会社を選んで「請求書を作る」→「PDFを作成する」で完成。そのままLINEやメールで送れます。" },
+  { t: "最初に1つだけ設定を", b: "請求書の画面の「発行者名・振込先・登録番号・締め日の設定」に、自分の名前（屋号）と振込先を入れておくと、毎回自動で請求書に入ります。20日締めなどの会社は締め日もここで選べます。" },
+];
+function TutorialOverlay({ onDone }) {
+  const [i, setI] = useState(0);
+  const step = TUTORIAL_STEPS[i];
+  const last = i === TUTORIAL_STEPS.length - 1;
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 90, display: "flex", alignItems: "center", justifyContent: "center", padding: 18 }}>
+      <div style={{ width: "100%", maxWidth: 400, background: "#242832", border: "1px solid #F5A623", borderRadius: 18, padding: "22px 20px 18px" }}>
+        <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
+          {TUTORIAL_STEPS.map((_, k) => <div key={k} style={{ flex: 1, height: 4, borderRadius: 2, background: k <= i ? "#F5A623" : "#3A3F4C" }} />)}
+        </div>
+        <div style={{ color: "#fff", fontSize: 18, fontWeight: 800, marginBottom: 10, lineHeight: 1.4 }}>{step.t}</div>
+        <div style={{ color: "#C7CBD4", fontSize: 14, lineHeight: 1.8, minHeight: 120 }}>{step.b}</div>
+        <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
+          {!last && <button onClick={onDone} style={{ flex: 1, background: "none", border: "1px solid #444A58", borderRadius: 10, padding: "12px", color: "#8A8F9C", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>スキップ</button>}
+          {i > 0 && <button onClick={() => setI(i - 1)} style={{ flex: 1, background: "#1C1F26", border: "1px solid #444A58", borderRadius: 10, padding: "12px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>戻る</button>}
+          <button onClick={() => (last ? onDone() : setI(i + 1))} style={{ flex: 2, background: "#F5A623", border: "none", borderRadius: 10, padding: "12px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" }}>{last ? "はじめる" : "次へ"}</button>
+        </div>
+        <div style={{ color: "#6B7280", fontSize: 11, textAlign: "center", marginTop: 10 }}>この案内は、設定画面からいつでも見直せます</div>
+      </div>
+    </div>
+  );
+}
+
+function SyncConflictScreen({ onChoose, localInfo, remoteInfo }) {
+  const desc = (i) => (i && i.days > 0 ? `仕事が入っている日：${i.days}日（最後は${dateLabelOf(i.last)}）` : "仕事の入力なし");
   const btn = { width: "100%", borderRadius: 12, padding: "14px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer", marginBottom: 10, border: "1px solid #3A3F4C", background: "#242832", color: "#fff" };
   return (
     <FullScreenCenter>
@@ -4559,9 +4912,32 @@ function SyncConflictScreen({ onChoose }) {
       <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 18, textAlign: "center" }}>
         この端末のデータと、クラウドに保存されているデータが違っています。どちらを使いますか？選ばなかった方は上書きされます。
       </div>
-      <button style={btn} onClick={() => onChoose(false)}>この端末のデータを使う<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>クラウドの内容を、この端末の内容で置き換えます</div></button>
-      <button style={btn} onClick={() => onChoose(true)}>クラウドのデータを使う<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>この端末の内容を、クラウドの内容で置き換えます</div></button>
+      <button style={btn} onClick={() => onChoose(false)}>この端末のデータを使う<div style={{ color: "#F5C26B", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(localInfo)}</div><div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>クラウドの内容を、この端末の内容で置き換えます</div></button>
+      <button style={btn} onClick={() => onChoose(true)}>クラウドのデータを使う<div style={{ color: "#F5C26B", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(remoteInfo)}</div>{remoteInfo && remoteInfo.time && <div style={{ color: "#C7CBD4", fontSize: 11, marginTop: 2 }}>最後にクラウドに保存：{remoteInfo.time}</div>}<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>この端末の内容を、クラウドの内容で置き換えます</div></button>
+      <div style={{ color: "#6B7280", fontSize: 11, lineHeight: 1.6, textAlign: "center", marginTop: 6 }}>迷ったら、仕事が多く入っている方を選んでください。</div>
     </FullScreenCenter>
+  );
+}
+
+// 目のボタンで見える/隠すを切り替えられるパスワード欄
+function PasswordInput({ value, onChange, placeholder, autoComplete }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div style={{ position: "relative" }}>
+      <input
+        type={show ? "text" : "password"} autoComplete={autoComplete} placeholder={placeholder} value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 46px 12px 14px" }}
+      />
+      <button
+        type="button"
+        onClick={() => setShow((v) => !v)}
+        aria-label={show ? "パスワードを隠す" : "パスワードを表示する"}
+        style={{ position: "absolute", right: 4, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", padding: 10, cursor: "pointer", display: "flex" }}
+      >
+        {show ? <EyeOff size={18} color="#8A8F9C" /> : <Eye size={18} color="#8A8F9C" />}
+      </button>
+    </div>
   );
 }
 
@@ -4691,11 +5067,7 @@ function LoginScreen() {
             onChange={(e) => setEmail(e.target.value)}
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
-          <input
-            type="password" autoComplete="current-password" placeholder="パスワード" value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
-          />
+          <PasswordInput autoComplete="current-password" placeholder="パスワード" value={password} onChange={setPassword} />
           {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
           <button
             type="submit" disabled={loading}
@@ -4707,7 +5079,7 @@ function LoginScreen() {
       ) : (
         <form onSubmit={handleSignup} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <input
-            type="text" placeholder="会社名" value={companyName}
+            type="text" placeholder="会社名・屋号" value={companyName}
             onChange={(e) => setCompanyName(e.target.value)}
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
@@ -4716,11 +5088,7 @@ function LoginScreen() {
             onChange={(e) => setEmail(e.target.value)}
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
-          <input
-            type="password" autoComplete="new-password" placeholder="パスワード" value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
-          />
+          <PasswordInput autoComplete="new-password" placeholder="パスワード（8文字以上）" value={password} onChange={setPassword} />
           {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
           <button
             type="submit" disabled={loading}
@@ -4772,11 +5140,7 @@ function RecoveryScreen({ onDone }) {
       <h1 style={{ color: "#F5A623", fontSize: 22, fontWeight: 800, margin: "0 0 8px", textAlign: "center" }}>新しいパスワード</h1>
       <div style={{ color: "#8A8F9C", fontSize: 12, textAlign: "center", marginBottom: 18 }}>8文字以上で設定してください。</div>
       <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <input
-          type="password" autoComplete="new-password" placeholder="新しいパスワード" value={pw}
-          onChange={(e) => setPw(e.target.value)}
-          style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
-        />
+        <PasswordInput autoComplete="new-password" placeholder="新しいパスワード" value={pw} onChange={setPw} />
         {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
         <button type="submit" disabled={loading} style={{ width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: "pointer", opacity: loading ? 0.7 : 1 }}>
           {loading ? "変更中…" : "パスワードを変更する"}
@@ -4854,10 +5218,14 @@ export default function AuthGate() {
           });
           if (cancelled) return;
           setAccessState("inactive");
-        } else if (error || !data) {
-          setAccessState("inactive");
+        } else if (error) {
+          // 電波がない時などは、前回確認した結果を使う(圏外の現場でも開けるように)
+          let cached = null;
+          try { cached = localStorage.getItem(`genbacho-access:${session.user.id}`); } catch (e) { /* 無視 */ }
+          setAccessState(cached === "active" ? "active" : "inactive");
         } else {
           setAccessState(data.is_active ? "active" : "inactive");
+          try { localStorage.setItem(`genbacho-access:${session.user.id}`, data.is_active ? "active" : "inactive"); } catch (e) { /* 無視 */ }
         }
       });
     return () => {

@@ -181,7 +181,7 @@ function NewCompanyModal({ onClose, onCreated }) {
         </button>
         <div style={{ color: "#fff", fontSize: 16, fontWeight: 800, marginBottom: 16 }}>新しい会社を登録</div>
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <input placeholder="会社名" value={companyName} onChange={(e) => setCompanyName(e.target.value)} style={fieldStyle} />
+          <input placeholder="会社名・屋号" value={companyName} onChange={(e) => setCompanyName(e.target.value)} style={fieldStyle} />
           <input type="email" autoComplete="off" placeholder="ログイン用メールアドレス" value={email} onChange={(e) => setEmail(e.target.value)} style={fieldStyle} />
           <input type="text" autoComplete="off" placeholder="ログイン用パスワード" value={password} onChange={(e) => setPassword(e.target.value)} style={fieldStyle} />
           <label style={{ color: "#8A8F9C", fontSize: 11 }}>初回請求日（2ヶ月後を初期値にしています。無料期間に合わせて変更可）</label>
