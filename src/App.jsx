@@ -18,7 +18,46 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.32";
+const APP_VERSION = "Ver 3.34";
+
+// ---------- 画面の色(ダーク/ライト) ----------
+const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
+const THEME_CSS = `
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1C1F26; --card: #242832; --card2: #2E333F; --cellData: #2E3A2E; --line: #333846; --chip: #3A3F4A;
+  --text: #FFFFFF; --text2: #C7CBD4; --text3: #8A8F9C; --text4: #6B7280;
+  --green: #8FD19E; --greenBg: #1F3A2A; --warn: #F5C26B; --blue: #7FB2F0; --red: #FF6B6B; --accentText: #F5A623;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F3F4F6; --card: #FFFFFF; --card2: #ECEEF2; --cellData: #E1F2E5; --line: #D5D9E0; --chip: #E3E6EB;
+  --text: #1C1F26; --text2: #333845; --text3: #5C6270; --text4: #868C99;
+  --green: #23803F; --greenBg: #DDF1E2; --warn: #9A6200; --blue: #2563C9; --red: #D23F3F; --accentText: #B86A00;
+}
+html, body { background: var(--bg); }
+input::placeholder, textarea::placeholder { color: var(--text4); }
+`;
+const resolveTheme = (pref) => (pref === "auto" ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : pref === "light" ? "light" : "dark");
+function applyTheme(pref) {
+  if (typeof document === "undefined") return;
+  const mode = resolveTheme(pref);
+  document.documentElement.setAttribute("data-theme", mode);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", mode === "light" ? "#F3F4F6" : "#1C1F26");
+}
+const readThemePref = () => { try { return localStorage.getItem(THEME_KEY) || "dark"; } catch (e) { return "dark"; } };
+if (typeof document !== "undefined") {
+  const st = document.createElement("style");
+  st.textContent = THEME_CSS;
+  document.head.appendChild(st);
+  applyTheme(readThemePref());
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => { if (readThemePref() === "auto") applyTheme("auto"); };
+    if (mq.addEventListener) mq.addEventListener("change", onChange);
+  }
+}
 
 // キーの順番が違っても同じ内容として比べるための文字列化(クラウドのjsonbは順番を保たないため)
 const canonStr = (v) => JSON.stringify(v, (k, val) => (val && typeof val === "object" && !Array.isArray(val) ? Object.keys(val).sort().reduce((o, key) => { o[key] = val[key]; return o; }, {}) : val)); // ファイルを渡すたびに番号を上げていく(トムが更新を確認できるように)
@@ -463,6 +502,7 @@ function buildPersonRows(entries, per) {
         [{ ...j, name: j.personName || "" }, ...(j.extraPeople || [])].forEach((p) => {
           const split = splitLegacyTransportExpenses(p.expenses);
           const pt = personParts(p);
+          if (partsSum(pt) === 0) return; // 0円の予定(自社の予定など)は請求書に載せない
           out.push({
             ...base, name: p.name || "",
             ninku: pt.ninku, overtime: pt.overtime,
@@ -491,7 +531,21 @@ const EXPENSE_LABEL_PRESETS = ["宿泊費"];
 const emptyTransport = () => ({ id: Date.now() + Math.random(), memo: "", km: "", ratePerKm: "20", roundTripKm: false });
 const emptyHighway = () => ({ id: Date.now() + Math.random(), fromIC: "", toIC: "", amount: "", roundTrip: false });
 
+// ---------- 時間(請求書には載らない) ----------
+const timeLabel = (j) => (j && j.startTime ? `${j.startTime}〜${j.endTime || ""}` : "");
+const toMin = (t) => { const m = /^(\d{1,2}):(\d{2})$/.exec(t || ""); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+// 1日の中の仕事を、開始時刻の早い順に並べる(時刻なしは後ろ、元の順番は保つ)
+const sortJobsByTime = (list) => list
+  .map((j, i) => [j, i])
+  .sort(([a, ia], [b, ib]) => { const ta = a.startTime || "99:99"; const tb = b.startTime || "99:99"; return ta < tb ? -1 : ta > tb ? 1 : ia - ib; })
+  .map(([j]) => j);
+const DEFAULT_AUTO_OT = { enabled: false, endOfDay: "17:00" };
+const DEFAULT_LOCK_SCREEN = { enabled: false, token: null, alarm: "60" };
+// iPhoneのカレンダーが読みに来る、予定の配信先(Supabase Edge Function)
+const CALENDAR_FEED_BASE = "https://rowqfnkhpidsquutnzfq.supabase.co/functions/v1/calendar-feed";
+
 const emptyJob = (taxEnabled = false, taxRate = 10) => ({
+  startTime: "", endTime: "",
   company: "", site: "", siteAddress: "", contactName: "", contactPhone: "", personName: "", ninku: 0, overtimeMode: "time", overtimeMin: 0,
   overtimeRatePerHour: 2500, overtimeAmount: 0, expenses: [], transports: [], highways: [], extraPeople: [], memo: "",
   taxEnabled, taxRate,
@@ -527,7 +581,6 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [alwaysTaxEnabled, setAlwaysTaxEnabled] = useState(false); // ONの時、新規入力は毎回自動で消費税がかかる
   const [alwaysTaxRate, setAlwaysTaxRate] = useState(10);
   const [taxCats, setTaxCats] = useState({ ...DEFAULT_TAX_CATS }); // どの項目に消費税をかけるか
-  const [icsTarget, setIcsTarget] = useState(null); // { title, items }
   const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
   useEffect(() => {
     const up = () => setOnline(true);
@@ -536,6 +589,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     window.addEventListener("offline", down);
     return () => { window.removeEventListener("online", up); window.removeEventListener("offline", down); };
   }, []);
+  const [autoOvertime, setAutoOvertime] = useState({ ...DEFAULT_AUTO_OT }); // 終了時刻から残業を自動で入れる
+  const [lockScreen, setLockScreen] = useState({ ...DEFAULT_LOCK_SCREEN }); // 当日の予定をロック画面に表示(iPhoneのカレンダー連携)
   const [tutorialDone, setTutorialDone] = useState(true); // 使い方の案内を見たか(新しい人だけfalseで始まる)
   TAX_CATS = taxCats; // 計算用の共通設定に反映(画面を描くたびに最新にする)
 
@@ -554,6 +609,12 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   // 端末内の保存場所はアカウントごとに分ける(同じスマホで別の人がログインしても混ざらないように)
   const DATA_KEY = `${STORAGE_KEY}:${userId || "local"}`;
   const SYNC_META_KEY = `invoice-app-sync-v1:${userId || "local"}`;
+
+  // 操作しながら進む案内(はじめての人・設定から見直す時)
+  useEffect(() => {
+    tourStore.set(!loading && !tutorialDone, () => setTutorialDone(true));
+  }, [loading, tutorialDone]);
+  useEffect(() => () => tourStore.set(false, null), []);
 
   const applyData = (data) => {
     setEntries(data.entries || {});
@@ -577,9 +638,11 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setAlwaysTaxRate(data.alwaysTaxRate || 10);
     setTaxCats({ ...DEFAULT_TAX_CATS, ...(data.taxCats || {}) });
     setTutorialDone(data.tutorialDone ?? true);
+    setAutoOvertime({ ...DEFAULT_AUTO_OT, ...(data.autoOvertime || {}) });
+    setLockScreen({ ...DEFAULT_LOCK_SCREEN, ...(data.lockScreen || {}) });
   };
 
-  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone });
+  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen });
 
   useEffect(() => {
     try {
@@ -630,7 +693,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, loading]);
+  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen, loading]);
 
   // ---------- クラウド保存(同期) ----------
   const readSyncMeta = () => {
@@ -830,14 +893,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setEntries((prev) => {
       const list = prev[dateKey] ? [...prev[dateKey]] : [];
       list.push(job);
-      return { ...prev, [dateKey]: list };
+      return { ...prev, [dateKey]: sortJobsByTime(list) };
     });
   };
   const updateJobInDay = (dateKey, idx, job) => {
     setEntries((prev) => {
       const list = prev[dateKey] ? [...prev[dateKey]] : [];
       list[idx] = job;
-      return { ...prev, [dateKey]: list };
+      return { ...prev, [dateKey]: sortJobsByTime(list) };
     });
   };
   const removeJobFromDay = (dateKey, idx) => {
@@ -848,7 +911,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   };
 
   const addComboPreset = (job) => {
-    setComboPresets((prev) => [...prev, { ...job, id: Date.now() }]);
+    const { startTime, endTime, ...rest } = job; // 時間はワンタップ登録には入れない
+    setComboPresets((prev) => [...prev, { ...rest, id: Date.now() }]);
   };
   const removeComboPreset = (id) => {
     setComboPresets((prev) => prev.filter((p) => p.id !== id));
@@ -866,7 +930,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
 
   if (loading) {
     return (
-      <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <div style={{ minHeight: "100vh", background: "var(--bg)", display: "flex", alignItems: "center", justifyContent: "center" }}>
         <Loader2 size={28} color="#F5A623" style={{ animation: "spin 1s linear infinite" }} />
         <style>{`@keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }`}</style>
       </div>
@@ -924,6 +988,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         dateKey={selectedDate}
         job={initial}
         isNew={editingIndex === null}
+        autoOvertime={autoOvertime}
         onSave={(jobsArray) => {
           // jobsArray: [本人分, 追加した人の分, ...]
           if (editingIndex !== null) {
@@ -998,7 +1063,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             dateKeys.forEach((k) => {
               const list = next[k] ? [...next[k]] : [];
               list.push(job);
-              next[k] = list;
+              next[k] = sortJobsByTime(list);
             });
             return next;
           });
@@ -1075,7 +1140,12 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         onImport={importData}
         taxCats={taxCats}
         setTaxCats={setTaxCats}
-        onShowTutorial={() => { setTutorialDone(false); setView("calendar"); }}
+        autoOvertime={autoOvertime}
+        setAutoOvertime={setAutoOvertime}
+        lockScreen={lockScreen}
+        setLockScreen={setLockScreen}
+        userId={userId}
+        onShowTutorial={() => { setPeekDate(null); setView("calendar"); setTutorialDone(false); }}
       />
     );
   }
@@ -1086,33 +1156,34 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const peekTotal = dayTotal(peekJobs);
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "20px 16px 40px" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 4 }}>
-          <h1 style={{ color: "#F5A623", fontSize: 22, fontWeight: 800, margin: 0, letterSpacing: 0.5 }}>現場帳</h1>
+          <h1 style={{ color: "var(--accentText)", fontSize: 22, fontWeight: 800, margin: 0, letterSpacing: 0.5 }}>現場帳</h1>
           <button
             onClick={() => setView("relations")}
-            style={{ background: "#242832", border: "1px solid #F5A623", borderRadius: 10, padding: "6px 10px", color: "#F5A623", fontSize: 12, fontWeight: 800, cursor: "pointer" }}
+            style={{ background: "var(--card)", border: "1px solid #F5A623", borderRadius: 10, padding: "6px 10px", color: "var(--accentText)", fontSize: 12, fontWeight: 800, cursor: "pointer" }}
           >
             関係先ノート
           </button>
         </div>
         {!online && (
-          <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, color: "var(--text3)", fontSize: 11, fontWeight: 700, marginBottom: 6 }}>
             <WifiOff size={12} /> 電波なし：この端末に保存中（電波が戻ったら自動でクラウドに送ります）
           </div>
         )}
         {saveStatus === "error" && (
-          <div title={saveError || ""} style={{ color: "#E85D5D", fontSize: 11, fontWeight: 600, marginBottom: 8 }}>保存に失敗しました</div>
+          <div title={saveError || ""} style={{ color: "var(--red)", fontSize: 11, fontWeight: 600, marginBottom: 8 }}>保存に失敗しました</div>
         )}
 
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "#242832", borderRadius: 14, padding: "10px 14px", marginTop: 16, border: "1px solid #333846" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--card)", borderRadius: 14, padding: "10px 14px", marginTop: 16, border: "1px solid var(--line)" }}>
           <button onClick={() => changeMonth(-1)} style={iconBtnStyle}><ChevronLeft size={20} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 17, fontWeight: 700 }}>{year}年 {month}月</div>
+          <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 700 }}>{year}年 {month}月</div>
           <button onClick={() => changeMonth(1)} style={iconBtnStyle}><ChevronRight size={20} color="#F5A623" /></button>
         </div>
 
         <button
+          data-tour="month-total"
           onClick={() => setView("invoice")}
           style={{ marginTop: 12, width: "100%", textAlign: "left", cursor: "pointer", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 14, padding: "14px 18px", position: "relative" }}
         >
@@ -1120,7 +1191,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             <span
               onClick={toggleSingleCompanyPaidFromCalendar}
               style={{
-                position: "absolute", top: 10, right: 14, background: paymentBadge.bg, color: "#fff",
+                position: "absolute", top: 10, right: 14, background: paymentBadge.bg, color: "var(--text)",
                 fontSize: 10, fontWeight: 800, borderRadius: 20, padding: "3px 9px",
                 cursor: monthCompaniesForPayment.length === 1 ? "pointer" : "default",
               }}
@@ -1132,13 +1203,13 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
           <div style={{ color: "#1C1F26", fontSize: 26, fontWeight: 800 }}>{yen(monthTotal)}</div>
         </button>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", marginTop: 20, marginBottom: 6 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(7,minmax(0,1fr))", marginTop: 20, marginBottom: 6 }}>
           {["日", "月", "火", "水", "木", "金", "土"].map((d, i) => (
-            <div key={d} style={{ textAlign: "center", fontSize: 11, color: i === 0 ? "#E85D5D" : i === 6 ? "#5D9CE8" : "#8A8F9C", fontWeight: 700 }}>{d}</div>
+            <div key={d} style={{ textAlign: "center", fontSize: 11, color: i === 0 ? "var(--red)" : i === 6 ? "var(--blue)" : "var(--text3)", fontWeight: 700 }}>{d}</div>
           ))}
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 6 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(7,minmax(0,1fr))", gap: 6 }}>
           {Array.from({ length: firstWeekday }).map((_, i) => <div key={"empty" + i} />)}
           {Array.from({ length: daysInMonth }).map((_, i) => {
             const day = i + 1;
@@ -1151,18 +1222,20 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             return (
               <button
                 key={day}
+                data-tour={isToday || (day === 1 && !(year === todayObj.getFullYear() && month === todayObj.getMonth() + 1)) ? "today" : undefined}
                 onClick={() => tapDay(k)}
                 style={{
-                  aspectRatio: "1", borderRadius: 10,
-                  border: isPeeking ? "2px solid #F5A623" : isToday ? "2px solid #5D9CE8" : "1px solid #2E323C",
-                  background: isPeeking ? "rgba(245,166,35,0.18)" : hasData ? "#2E3A2E" : "#242832",
+                  minHeight: 48, aspectRatio: "1", borderRadius: 10, width: "100%", minWidth: 0, overflow: "hidden", boxSizing: "border-box",
+                  border: isPeeking ? "2px solid #F5A623" : isToday ? "2px solid var(--blue)" : "1px solid var(--line)",
+                  background: isPeeking ? "rgba(245,166,35,0.18)" : hasData ? "var(--cellData)" : "var(--card)",
                   display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
                   cursor: "pointer", padding: 2, gap: 1, position: "relative",
                 }}
               >
-                <span style={{ color: isPeeking ? "#F5A623" : hasData ? "#8FD19E" : "#C7CBD4", fontSize: 14, fontWeight: isToday || isPeeking ? 800 : 600, lineHeight: 1.1 }}>{day}</span>
-                {hasData && <span style={{ color: isPeeking ? "#F5A623" : "#C9EBD1", fontSize: 11, fontWeight: 800, lineHeight: 1.1, letterSpacing: -0.3 }}>{shortYen(total)}</span>}
-                {isToday && !hasData && <span style={{ color: "#5D9CE8", fontSize: 9, fontWeight: 800, lineHeight: 1 }}>今日</span>}
+                <span style={{ color: isPeeking ? "var(--accentText)" : hasData ? "var(--green)" : "var(--text2)", fontSize: 14, fontWeight: isToday || isPeeking ? 800 : 600, lineHeight: 1.1 }}>{day}</span>
+                {hasData && total > 0 && <span style={{ color: isPeeking ? "var(--accentText)" : "var(--green)", fontSize: 11, fontWeight: 800, lineHeight: 1.1, letterSpacing: -0.3, whiteSpace: "nowrap", maxWidth: "100%", overflow: "hidden" }}>{shortYen(total)}</span>}
+                {hasData && total === 0 && <span style={{ color: isPeeking ? "var(--accentText)" : "var(--blue)", fontSize: 10, fontWeight: 800, lineHeight: 1.1, whiteSpace: "nowrap" }}>予定</span>}
+                {isToday && !hasData && <span style={{ color: "var(--blue)", fontSize: 9, fontWeight: 800, lineHeight: 1 }}>今日</span>}
                 {jobs.length > 1 && (
                   <span style={{ position: "absolute", top: 2, right: 2, background: "#F5A623", color: "#1C1F26", fontSize: 9, fontWeight: 800, borderRadius: 6, padding: "0 4px", lineHeight: 1.3 }}>
                     {jobs.length}
@@ -1174,86 +1247,68 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         </div>
 
         {peekDate && (
-          <div style={{ marginTop: 14, background: "#242832", border: "1px solid #F5A623", borderRadius: 14, padding: 14 }}>
+          <div style={{ marginTop: 14, background: "var(--card)", border: "1px solid #F5A623", borderRadius: 14, padding: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: peekHasData ? 10 : 0 }}>
-              <span style={{ color: "#fff", fontSize: 14, fontWeight: 800 }}>{month}月{Number(peekDate.split("-")[2])}日</span>
-              <span style={{ color: "#F5A623", fontSize: 16, fontWeight: 800 }}>{yen(peekTotal)}</span>
+              <span style={{ color: "var(--text)", fontSize: 14, fontWeight: 800 }}>{month}月{Number(peekDate.split("-")[2])}日</span>
+              <span style={{ color: "var(--accentText)", fontSize: 16, fontWeight: 800 }}>{yen(peekTotal)}</span>
             </div>
             {peekHasData && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
                 {peekJobs.map((j, idx) => (
-                  <div key={idx} onClick={() => openJobDetail(peekDate, idx)} style={{ display: "flex", justifyContent: "space-between", background: "#1C1F26", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
-                    <span style={{ color: "#C7CBD4", fontSize: 12 }}>{j.company || "未設定"}{j.site ? `　${j.site}` : ""}</span>
-                    <span style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>{yen(jobTotal(j))}</span>
+                  <div key={idx} onClick={() => openJobDetail(peekDate, idx)} style={{ display: "flex", justifyContent: "space-between", background: "var(--bg)", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
+                    <span style={{ color: "var(--text2)", fontSize: 12 }}>{j.startTime && <span style={{ color: "var(--blue)", fontWeight: 700 }}>{timeLabel(j)}　</span>}{j.company || "未設定"}{j.site ? `　${j.site}` : ""}</span>
+                    <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 700 }}>{yen(jobTotal(j))}</span>
                   </div>
                 ))}
               </div>
             )}
             <button
+              data-tour="peek-open"
               onClick={() => openDayJobs(peekDate)}
               style={{ width: "100%", background: "#F5A623", border: "none", borderRadius: 10, padding: "10px", color: "#1C1F26", fontSize: 13, fontWeight: 800, cursor: "pointer" }}
             >
               {peekHasData ? "詳しく見る・修正する" : "入力する"}
             </button>
-            {peekHasData && (
-              <button
-                onClick={() => setIcsTarget({ title: `${month}月${Number(peekDate.split("-")[2])}日の予定`, items: peekJobs.map((job, idx) => ({ date: peekDate, idx, job })) })}
-                style={{ marginTop: 8, width: "100%", background: "none", border: "1px solid #444A58", borderRadius: 10, padding: "8px", color: "#C7CBD4", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-              >
-                <CalendarPlus size={14} /> iPhoneのカレンダーに入れる
-              </button>
-            )}
+
           </div>
         )}
 
         <button
           onClick={() => setView("bulkAdd")}
-          style={{ marginTop: 14, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 12, padding: "11px", color: "#F5A623", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+          style={{ marginTop: 14, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 12, padding: "11px", color: "var(--accentText)", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
         >
           <Zap size={14} /> まとめて予定を編集する
         </button>
         <button
-          onClick={() => {
-            const todayKey = keyOf(todayObj.getFullYear(), todayObj.getMonth() + 1, todayObj.getDate());
-            const items = [];
-            Object.entries(entries).filter(([k]) => k.startsWith(monthKey(year, month)) && k >= todayKey).sort(([a], [b]) => a.localeCompare(b))
-              .forEach(([k, jobs]) => (jobs || []).forEach((job, idx) => items.push({ date: k, idx, job })));
-            setIcsTarget({ title: `${year}年${month}月の今日以降の予定`, items });
-          }}
-          style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #6B7280", borderRadius: 12, padding: "11px", color: "#8A8F9C", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-        >
-          <CalendarPlus size={14} /> 予定をiPhoneのカレンダーに入れる
-        </button>
-        <button
           onClick={() => setView("history")}
-          style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #6B7280", borderRadius: 12, padding: "11px", color: "#8A8F9C", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+          style={{ marginTop: 8, width: "100%", background: "var(--card)", border: "1px dashed var(--text4)", borderRadius: 12, padding: "11px", color: "var(--text3)", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
         >
           <Search size={14} /> 会社ごとの履歴を見る
         </button>
         <button
+          data-tour="settings"
           onClick={() => setView("settings")}
-          style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #6B7280", borderRadius: 12, padding: "11px", color: "#8A8F9C", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+          style={{ marginTop: 8, width: "100%", background: "var(--card)", border: "1px dashed var(--text4)", borderRadius: 12, padding: "11px", color: "var(--text3)", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
         >
           <Settings size={14} /> 設定
         </button>
         {onBackToAdmin && (
           <button
             onClick={onBackToAdmin}
-            style={{ marginTop: 8, width: "100%", background: "#1F3A2A", border: "none", borderRadius: 12, padding: "11px", color: "#5AC878", fontSize: 13, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            style={{ marginTop: 8, width: "100%", background: "var(--greenBg)", border: "none", borderRadius: 12, padding: "11px", color: "var(--green)", fontSize: 13, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
           >
             管理画面に戻る
           </button>
         )}
 
-        <p style={{ color: "#5A5F6B", fontSize: 11, textAlign: "center", marginTop: 20 }}>
+        <p style={{ color: "var(--text4)", fontSize: 11, textAlign: "center", marginTop: 20 }}>
           日付をタップするとその場で金額を確認できます。1日に複数件の仕事も追加できます。
         </p>
-        <p style={{ color: "#5A5F6B", fontSize: 11, textAlign: "right", marginTop: 8 }}>
+        <p style={{ color: "var(--text4)", fontSize: 11, textAlign: "right", marginTop: 8 }}>
           {APP_VERSION}
         </p>
       </div>
-      {icsTarget && <IcsExportModal items={icsTarget.items} title={icsTarget.title} onClose={() => setIcsTarget(null)} />}
-      {!tutorialDone && <TutorialOverlay onDone={() => setTutorialDone(true)} />}
+
       <style>{`
         *, *::before, *::after { box-sizing: border-box; }
         html, body { width: 100%; overflow-x: hidden; }
@@ -1265,10 +1320,10 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
 
 function SaveIndicator({ status, error }) {
   const map = {
-    idle: { text: "", color: "#5A5F6B" },
-    saving: { text: "保存中…", color: "#8A8F9C" },
-    saved: { text: "保存済み", color: "#8FD19E" },
-    error: { text: "保存に失敗", color: "#E85D5D" },
+    idle: { text: "", color: "var(--text4)" },
+    saving: { text: "保存中…", color: "var(--text3)" },
+    saved: { text: "保存済み", color: "var(--green)" },
+    error: { text: "保存に失敗", color: "var(--red)" },
   };
   const s = map[status] || map.idle;
   if (!s.text) return <span />;
@@ -1314,13 +1369,13 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
-          <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
+          <button data-tour="back-day" onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
           <div>
-            <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>{m}月{d}日</div>
-            <div style={{ color: "#6B7280", fontSize: 11 }}>{y}年</div>
+            <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>{m}月{d}日</div>
+            <div style={{ color: "var(--text4)", fontSize: 11 }}>{y}年</div>
           </div>
         </div>
 
@@ -1328,9 +1383,9 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
           <button
             onClick={() => setShowQuickAdd((v) => !v)}
             style={{
-              width: "100%", background: showQuickAdd ? "rgba(245,166,35,0.1)" : "#242832",
+              width: "100%", background: showQuickAdd ? "rgba(245,166,35,0.1)" : "var(--card)",
               border: "1px solid #F5A623", borderRadius: 10,
-              color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", padding: "9px",
+              color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", padding: "9px",
               display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
             }}
           >
@@ -1344,10 +1399,10 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                   <button
                     onClick={() => setEditingCombos((v) => !v)}
                     style={{
-                      background: editingCombos ? "#F5A623" : "#242832",
+                      background: editingCombos ? "#F5A623" : "var(--card)",
                       border: "1px solid #F5A623",
                       borderRadius: 8,
-                      color: editingCombos ? "#1C1F26" : "#F5A623",
+                      color: editingCombos ? "#1C1F26" : "var(--accentText)",
                       fontSize: 12, fontWeight: 800, cursor: "pointer", padding: "6px 12px",
                       display: "flex", alignItems: "center", gap: 4,
                     }}
@@ -1364,19 +1419,19 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                       onClick={() => (editingCombos ? null : onAddQuick(p))}
                       style={{
                         padding: "10px 14px", borderRadius: 12, border: "1px solid #F5A623",
-                        background: "rgba(245,166,35,0.1)", color: "#F5A623", fontSize: 12, fontWeight: 700,
+                        background: "rgba(245,166,35,0.1)", color: "var(--accentText)", fontSize: 12, fontWeight: 700,
                         cursor: editingCombos ? "default" : "pointer", textAlign: "left", display: "flex", flexDirection: "column", gap: 2,
                       }}
                     >
                       <span>{p.company || "会社未設定"}{p.site ? `　${p.site}` : ""}</span>
-                      <span style={{ color: "#C7CBD4", fontWeight: 500, fontSize: 11 }}>{yen(jobTotal(p))}</span>
+                      <span style={{ color: "var(--text2)", fontWeight: 500, fontSize: 11 }}>{yen(jobTotal(p))}</span>
                     </button>
                     {editingCombos && (
                       <button
                         onClick={() => setConfirmRemoveCombo(p.id)}
                         style={{
                           position: "absolute", top: -8, right: -8, width: 22, height: 22, borderRadius: 11,
-                          background: "#E85D5D", border: "2px solid #1C1F26", color: "#fff", fontSize: 13, fontWeight: 800,
+                          background: "var(--red)", border: "2px solid var(--bg)", color: "var(--text)", fontSize: 13, fontWeight: 800,
                           cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
                         }}
                       >
@@ -1390,7 +1445,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                     onClick={() => setShowCreateCombo(true)}
                     style={{
                       padding: "10px 14px", borderRadius: 12, border: "1px dashed #F5A623",
-                      background: "#242832", color: "#F5A623", fontSize: 12, fontWeight: 700,
+                      background: "var(--card)", color: "var(--accentText)", fontSize: 12, fontWeight: 700,
                       cursor: "pointer", display: "flex", alignItems: "center", gap: 4,
                     }}
                   >
@@ -1405,8 +1460,8 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             <button
               onClick={() => (jobs.length === 1 ? setExpenseQuickIdx(0) : setShowPickJobForExpense(true))}
               style={{
-                marginTop: 8, width: "100%", background: "#242832", border: "1px solid #F5A623", borderRadius: 10,
-                color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", padding: "9px",
+                marginTop: 8, width: "100%", background: "var(--card)", border: "1px solid #F5A623", borderRadius: 10,
+                color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", padding: "9px",
                 display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
               }}
             >
@@ -1415,17 +1470,17 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
           )}
         </div>
 
-        <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>この日の仕事（{jobs.length}件）</div>
+        <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>この日の仕事（{jobs.length}件）</div>
 
         {jobs.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "24px 0", color: "#5A5F6B", fontSize: 13 }}>まだ入力がありません</div>
+          <div style={{ textAlign: "center", padding: "24px 0", color: "var(--text4)", fontSize: 13 }}>まだ入力がありません</div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
             {jobs.map((j, idx) => (
-              <div key={idx} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12 }}>
+              <div key={idx} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0, minWidth: 0 }}>
-                    <div style={{ color: "#fff", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={{ color: "var(--text)", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
                       {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
                       {j.extraPeople && j.extraPeople.length > 0 && (
                         <span style={{ background: "#F5A623", color: "#1C1F26", fontSize: 10, fontWeight: 800, borderRadius: 6, padding: "1px 6px" }}>
@@ -1433,29 +1488,32 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                         </span>
                       )}
                     </div>
+                    {j.startTime && (
+                      <div style={{ color: "var(--blue)", fontSize: 12, fontWeight: 700, marginTop: 2 }}>🕗 {timeLabel(j)}</div>
+                    )}
                     {(j.personName || (j.extraPeople && j.extraPeople.some((p) => p.name))) && (
-                      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2 }}>
+                      <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2 }}>
                         {[j.personName, ...(j.extraPeople || []).map((p) => p.name)].filter(Boolean).join("・")}
                       </div>
                     )}
                     {(j.contactName || j.contactPhone) && (
-                      <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 3 }}>担当：{j.contactName || "－"}{j.contactPhone ? `　${j.contactPhone}` : ""}</div>
+                      <div style={{ color: "var(--text2)", fontSize: 12, marginTop: 3 }}>担当：{j.contactName || "－"}{j.contactPhone ? `　${j.contactPhone}` : ""}</div>
                     )}
                     {j.siteAddress && (
-                      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>住所：{j.siteAddress}</div>
+                      <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>住所：{j.siteAddress}</div>
                     )}
                     {j.memo && (
-                      <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>内容：{j.memo}</div>
+                      <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>内容：{j.memo}</div>
                     )}
-                    <div style={{ color: "#6B7280", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 消費税${yen(totalTax(j))}` : ""}</div>
+                    <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 消費税${yen(totalTax(j))}` : ""}</div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <span style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{yen(jobTotal(j))}</span>
+                    <span style={{ color: "var(--accentText)", fontSize: 14, fontWeight: 800 }}>{yen(jobTotal(j))}</span>
                     <button onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}>
-                      <Pencil size={15} color="#8A8F9C" />
+                      <Pencil size={15} color="var(--text3)" />
                     </button>
                     <button onClick={() => setConfirmRemoveIdx(idx)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }}>
-                      <Trash2 size={15} color="#5A5F6B" />
+                      <Trash2 size={15} color="var(--text4)" />
                     </button>
                   </div>
                 </div>
@@ -1465,8 +1523,9 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
         )}
 
         <button
+          data-tour="add-job"
           onClick={onOpenNew}
-          style={{ width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 12, padding: "12px", color: "#F5A623", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+          style={{ width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 12, padding: "12px", color: "var(--accentText)", fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
         >
           <Plus size={16} /> 仕事を追加する
         </button>
@@ -1479,15 +1538,15 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {confirmRemoveIdx !== null && (
         <Modal onClose={() => setConfirmRemoveIdx(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>この仕事を削除しますか？</div>
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>この仕事を削除しますか？</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16 }}>
             {jobs[confirmRemoveIdx]?.company || "未設定"}（{yen(jobTotal(jobs[confirmRemoveIdx] || {}))}）
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmRemoveIdx(null)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmRemoveIdx(null)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { onRemove(confirmRemoveIdx); setConfirmRemoveIdx(null); }}
-              style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
             >
               削除する
             </button>
@@ -1497,42 +1556,48 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {detailIdx !== null && jobs[detailIdx] && (
         <div onClick={closeDetail} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)", zIndex: 60, overflowY: "auto", padding: "24px 14px" }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520, margin: "0 auto", background: "#242832", borderRadius: 18, padding: "22px 20px 30px", border: "1px solid #F5A623", position: "relative" }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520, margin: "0 auto", background: "var(--card)", borderRadius: 18, padding: "22px 20px 30px", border: "1px solid #F5A623", position: "relative" }}>
             <button onClick={closeDetail} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}>
-              <X size={24} color="#8A8F9C" />
+              <X size={24} color="var(--text3)" />
             </button>
-            <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
-            <div style={{ color: "#fff", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
+            <div style={{ color: "var(--accentText)", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
+            <div style={{ color: "var(--text)", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
 
             {(() => {
               const dj = jobs[detailIdx];
               const people = [dj.personName, ...(dj.extraPeople || []).map((p) => p.name)].filter(Boolean);
-              const label = { color: "#8A8F9C", fontSize: 13, fontWeight: 700 };
-              const block = { marginTop: 18, borderTop: "1px solid #333846", paddingTop: 14 };
-              const nothing = !dj.site && !dj.contactName && !dj.contactPhone && !dj.siteAddress && !dj.memo;
+              const label = { color: "var(--text3)", fontSize: 13, fontWeight: 700 };
+              const block = { marginTop: 18, borderTop: "1px solid var(--line)", paddingTop: 14 };
+              const nothing = !dj.startTime && !dj.site && !dj.contactName && !dj.contactPhone && !dj.siteAddress && !dj.memo;
               return (
                 <>
-                  <div style={{ marginTop: 14, background: "#1C1F26", borderRadius: 12, padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ marginTop: 14, background: "var(--bg)", borderRadius: 12, padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
-                      <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700 }}>この仕事の金額{(dj.extraPeople || []).length > 0 ? `（${(dj.extraPeople || []).length + 1}人分）` : ""}</div>
-                      {people.length > 0 && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 2 }}>{people.join("・")}</div>}
+                      <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700 }}>この仕事の金額{(dj.extraPeople || []).length > 0 ? `（${(dj.extraPeople || []).length + 1}人分）` : ""}</div>
+                      {people.length > 0 && <div style={{ color: "var(--text2)", fontSize: 12, marginTop: 2 }}>{people.join("・")}</div>}
                     </div>
-                    <div style={{ color: "#F5A623", fontSize: 24, fontWeight: 800 }}>{yen(jobTotal(dj))}</div>
+                    <div style={{ color: "var(--accentText)", fontSize: 24, fontWeight: 800 }}>{yen(jobTotal(dj))}</div>
                   </div>
+                  {dj.startTime && (
+                    <div style={block}>
+                      <div style={label}>時間</div>
+                      <div style={{ color: "var(--blue)", fontSize: 24, fontWeight: 800, marginTop: 4 }}>{timeLabel(dj)}</div>
+                    </div>
+                  )}
                   {dj.site && (
                     <div style={block}>
                       <div style={label}>現場名</div>
-                      <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{dj.site}</div>
+                      <div style={{ color: "var(--text)", fontSize: 20, fontWeight: 700, marginTop: 4, lineHeight: 1.5 }}>{dj.site}</div>
                     </div>
                   )}
                   {(dj.contactName || dj.contactPhone) && (
                     <div style={block}>
                       <div style={label}>担当者</div>
-                      {dj.contactName && <div style={{ color: "#fff", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{dj.contactName}</div>}
+                      {dj.contactName && <div style={{ color: "var(--text)", fontSize: 20, fontWeight: 700, marginTop: 4 }}>{dj.contactName}</div>}
                       {dj.contactPhone && (
-                        <a href={`tel:${dj.contactPhone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 24, fontWeight: 800, textDecoration: "none", display: "inline-block", marginTop: 4 }}>
+                        <a href={`tel:${dj.contactPhone.replace(/[^0-9+]/g, "")}`} style={{ color: "var(--green)", fontSize: 24, fontWeight: 800, textDecoration: "none", display: "inline-block", marginTop: 4 }}>
                           {dj.contactPhone}
-                          <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 2 }}>📞 タップで発信</div>
+                          <div style={{ color: "var(--green)", fontSize: 13, fontWeight: 700, marginTop: 2 }}>📞 タップで発信</div>
                         </a>
                       )}
                     </div>
@@ -1543,21 +1608,21 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                       <a
                         href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(dj.siteAddress)}`}
                         target="_blank" rel="noopener noreferrer"
-                        style={{ display: "block", color: "#fff", fontSize: 18, marginTop: 4, lineHeight: 1.6, whiteSpace: "pre-wrap", textDecoration: "underline", textDecorationColor: "#5AC878" }}
+                        style={{ display: "block", color: "var(--text)", fontSize: 18, marginTop: 4, lineHeight: 1.6, whiteSpace: "pre-wrap", textDecoration: "underline", textDecorationColor: "var(--green)" }}
                       >
                         {dj.siteAddress}
-                        <div style={{ color: "#5AC878", fontSize: 13, fontWeight: 700, marginTop: 4, textDecoration: "none" }}>📍 タップでGoogleマップを開く</div>
+                        <div style={{ color: "var(--green)", fontSize: 13, fontWeight: 700, marginTop: 4, textDecoration: "none" }}>📍 タップでGoogleマップを開く</div>
                       </a>
                     </div>
                   )}
                   {dj.memo && (
                     <div style={block}>
                       <div style={label}>内容メモ</div>
-                      <div style={{ color: "#fff", fontSize: 17, marginTop: 4, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{dj.memo}</div>
+                      <div style={{ color: "var(--text)", fontSize: 17, marginTop: 4, lineHeight: 1.7, whiteSpace: "pre-wrap" }}>{dj.memo}</div>
                     </div>
                   )}
                   {nothing && (
-                    <div style={{ marginTop: 16, color: "#6B7280", fontSize: 12, lineHeight: 1.6 }}>現場名・担当者・住所・メモは、編集画面から入れておくとここに大きく出ます。</div>
+                    <div style={{ marginTop: 16, color: "var(--text4)", fontSize: 12, lineHeight: 1.6 }}>時間・現場名・担当者・住所・メモは、編集画面から入れておくとここに大きく出ます。</div>
                   )}
                 </>
               );
@@ -1575,12 +1640,12 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {confirmRemoveCombo !== null && (
         <Modal onClose={() => setConfirmRemoveCombo(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 16 }}>このワンタップボタンを削除しますか？</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 16 }}>このワンタップボタンを削除しますか？</div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmRemoveCombo(null)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmRemoveCombo(null)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { onRemoveCombo(confirmRemoveCombo); setConfirmRemoveCombo(null); }}
-              style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
             >
               削除する
             </button>
@@ -1599,15 +1664,15 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {showPickJobForSite && (
         <Modal onClose={() => setShowPickJobForSite(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>どの仕事の現場を変えますか？</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>どの仕事の現場を変えますか？</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {jobs.map((j, idx) => (
               <button
                 key={idx}
                 onClick={() => { setShowPickJobForSite(false); setSiteQuickIdx(idx); }}
                 style={{
-                  width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10,
-                  padding: "10px 12px", color: "#fff", fontSize: 13, cursor: "pointer",
+                  width: "100%", textAlign: "left", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10,
+                  padding: "10px 12px", color: "var(--text)", fontSize: 13, cursor: "pointer",
                 }}
               >
                 {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
@@ -1620,15 +1685,15 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {showPickJobForExpense && (
         <Modal onClose={() => setShowPickJobForExpense(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>どの仕事の費用・残業を編集しますか？</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>どの仕事の費用・残業を編集しますか？</div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {jobs.map((j, idx) => (
               <button
                 key={idx}
                 onClick={() => { setShowPickJobForExpense(false); setExpenseQuickIdx(idx); }}
                 style={{
-                  width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10,
-                  padding: "10px 12px", color: "#fff", fontSize: 13, cursor: "pointer",
+                  width: "100%", textAlign: "left", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10,
+                  padding: "10px 12px", color: "var(--text)", fontSize: 13, cursor: "pointer",
                 }}
               >
                 {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
@@ -1651,9 +1716,9 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
 
       {showCreateCombo && (
         <Modal onClose={() => setShowCreateCombo(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>ワンタップ登録を新規作成</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>ワンタップ登録を新規作成</div>
 
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 6 }}>会社</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 6 }}>会社</div>
           <RecentPresetChips
             items={companies}
             renderItem={(c) => (
@@ -1664,7 +1729,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             <input value={newComboCompany} onChange={(e) => setNewComboCompany(e.target.value)} placeholder="会社名を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
 
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 14, marginBottom: 6 }}>現場名（任意）</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 14, marginBottom: 6 }}>現場名（任意）</div>
           <RecentPresetChips
             items={sitePresets}
             renderItem={(s) => (
@@ -1675,7 +1740,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             <input value={newComboSite} onChange={(e) => setNewComboSite(e.target.value)} placeholder="現場名を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
 
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 14, marginBottom: 6 }}>人工</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 14, marginBottom: 6 }}>人工</div>
           <RecentPresetChips
             items={ninkuPresets}
             renderItem={(v) => (
@@ -1686,7 +1751,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
             <input type="text" inputMode="numeric" value={newComboNinku === 0 ? "" : String(newComboNinku)} onChange={(e) => setNewComboNinku(e.target.value.replace(/[^0-9]/g, ""))} placeholder="金額を直接入力" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           </div>
 
-          <p style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10 }}>残業代・交通費など詳しい内容は、登録後に一度使ってから通常の入力画面で調整できます。</p>
+          <p style={{ color: "var(--text4)", fontSize: 11, marginTop: 10 }}>残業代・交通費など詳しい内容は、登録後に一度使ってから通常の入力画面で調整できます。</p>
 
           <button onClick={createComboFromScratch} style={modalBtnStyle}>登録する</button>
         </Modal>
@@ -1708,8 +1773,8 @@ function QuickExpenseModal({ job, onClose, onSave }) {
 
   return (
     <Modal onClose={onClose}>
-      <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 4 }}>諸経費を編集</div>
-      <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
+      <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 4 }}>諸経費を編集</div>
+      <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10 }}>
         {job.company || "未設定"}{job.site ? `　${job.site}` : ""}
       </div>
 
@@ -1723,7 +1788,7 @@ function QuickExpenseModal({ job, onClose, onSave }) {
       {expenses.length > 0 && (
         <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
           {expenses.map((e) => (
-            <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
+            <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
               <input
                 value={e.label}
                 onChange={(ev) => updateLabel(e.id, ev.target.value)}
@@ -1736,13 +1801,13 @@ function QuickExpenseModal({ job, onClose, onSave }) {
                 onChange={(ev) => updateAmount(e.id, ev.target.value)}
                 style={{ ...inputStyle, width: 80, flexShrink: 0, boxSizing: "border-box", textAlign: "right" }}
               />
-              <span style={{ color: "#8A8F9C", fontSize: 11 }}>円</span>
+              <span style={{ color: "var(--text3)", fontSize: 11 }}>円</span>
               <button onClick={() => setConfirmDeleteId(e.id)} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                <Trash2 size={14} color="#8A8F9C" />
+                <Trash2 size={14} color="var(--text3)" />
               </button>
             </div>
           ))}
-          <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right" }}>小計 {yen(expensesTotal(expenses))}</div>
+          <div style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, textAlign: "right" }}>小計 {yen(expensesTotal(expenses))}</div>
         </div>
       )}
 
@@ -1750,12 +1815,12 @@ function QuickExpenseModal({ job, onClose, onSave }) {
 
       {confirmDeleteId !== null && (
         <Modal onClose={() => setConfirmDeleteId(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmDeleteId(null)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmDeleteId(null)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { removeExpense(confirmDeleteId); setConfirmDeleteId(null); }}
-              style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
             >
               削除する
             </button>
@@ -1777,7 +1842,7 @@ function OvertimeQuickChips({ minStr, onPick }) {
         <button
           key={v}
           onClick={() => onPick(Number(minStr || 0) === v ? "" : String(v))}
-          style={{ padding: "7px 11px", borderRadius: 16, fontSize: 13, fontWeight: 700, cursor: "pointer", border: Number(minStr || 0) === v ? "1.5px solid #F5A623" : "1px solid #333846", background: Number(minStr || 0) === v ? "rgba(245,166,35,0.15)" : "#1C1F26", color: Number(minStr || 0) === v ? "#F5A623" : "#C7CBD4" }}
+          style={{ padding: "7px 11px", borderRadius: 16, fontSize: 13, fontWeight: 700, cursor: "pointer", border: Number(minStr || 0) === v ? "1.5px solid #F5A623" : "1px solid var(--line)", background: Number(minStr || 0) === v ? "rgba(245,166,35,0.15)" : "var(--bg)", color: Number(minStr || 0) === v ? "var(--accentText)" : "var(--text2)" }}
         >
           {l}
         </button>
@@ -1792,12 +1857,12 @@ function FoldSection({ title, summary, children }) {
     <div style={{ marginTop: 10 }}>
       <button
         onClick={() => setOpen((v) => !v)}
-        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "9px 12px", color: "#C7CBD4", fontWeight: 800, fontSize: 13, cursor: "pointer" }}
+        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "9px 12px", color: "var(--text2)", fontWeight: 800, fontSize: 13, cursor: "pointer" }}
       >
         <span>{title}</span>
-        <span style={{ display: "flex", alignItems: "center", gap: 6, color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>
+        <span style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--green)", fontSize: 12, fontWeight: 700 }}>
           {summary}
-          {open ? <ChevronUp size={16} color="#F5A623" /> : <ChevronDown size={16} color="#8A8F9C" />}
+          {open ? <ChevronUp size={16} color="#F5A623" /> : <ChevronDown size={16} color="var(--text3)" />}
         </span>
       </button>
       {open && <div style={{ marginTop: 8 }}>{children}</div>}
@@ -1837,15 +1902,15 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
     highways,
   });
 
-  const title = (t) => <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 800, margin: "18px 0 8px" }}>{t}</div>;
-  const box = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 10, padding: "8px 10px", marginBottom: 8, display: "flex", flexDirection: "column", gap: 6 };
+  const title = (t) => <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 800, margin: "18px 0 8px" }}>{t}</div>;
+  const box = { background: "var(--bg)", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", marginBottom: 8, display: "flex", flexDirection: "column", gap: 6 };
   const numInput = { ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box" };
-  const addBtn = { width: "100%", padding: "10px", borderRadius: 10, border: "1px dashed #F5A623", background: "#242832", color: "#F5A623", fontWeight: 800, fontSize: 13, cursor: "pointer" };
+  const addBtn = { width: "100%", padding: "10px", borderRadius: 10, border: "1px dashed #F5A623", background: "var(--card)", color: "var(--accentText)", fontWeight: 800, fontSize: 13, cursor: "pointer" };
 
   return (
     <Modal onClose={onClose}>
-      <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 2 }}>費用・残業を編集</div>
-      <div style={{ color: "#8A8F9C", fontSize: 11 }}>{job.company || "未設定"}{job.site ? `　${job.site}` : ""}</div>
+      <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 2 }}>費用・残業を編集</div>
+      <div style={{ color: "var(--text3)", fontSize: 11 }}>{job.company || "未設定"}{job.site ? `　${job.site}` : ""}</div>
 
       <FoldSection title="残業代" summary={yen(otAmount)}>
       <ChipRow>
@@ -1863,7 +1928,7 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
           <input type="text" inputMode="numeric" placeholder="残業代の金額" value={otManual} onChange={(e) => setOtManual(digits(e.target.value))} style={{ ...numInput, width: "100%" }} />
         </div>
       )}
-      <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>残業代 {yen(otAmount)}</div>
+      <div style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>残業代 {yen(otAmount)}</div>
       </FoldSection>
 
       <FoldSection title="燃料費" summary={`${transports.length}件 ・ ${yen(transportsTotal(transports))}`}>
@@ -1871,23 +1936,23 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
         <div key={t.id} style={box}>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input value={t.memo || ""} onChange={(e) => updTransport(t.id, { memo: e.target.value })} placeholder="区間（例: 本社→現場）" style={numInput} />
-            <button onClick={() => delTransport(t.id)} style={relSmallBtn}><Trash2 size={15} color="#8A8F9C" /></button>
+            <button onClick={() => delTransport(t.id)} style={relSmallBtn}><Trash2 size={15} color="var(--text3)" /></button>
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input type="text" inputMode="decimal" placeholder="距離" value={t.km || ""} onChange={(e) => updTransport(t.id, { km: e.target.value.replace(/[^0-9.]/g, "") })} style={{ ...numInput, flex: "0 0 80px" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>km ×</span>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>km ×</span>
             <input type="text" inputMode="numeric" placeholder="単価" value={t.ratePerKm || ""} onChange={(e) => updTransport(t.id, { ratePerKm: digits(e.target.value) })} style={{ ...numInput, flex: "0 0 80px" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>円</span>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>円</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Chip active={!!t.roundTripKm} onClick={() => updTransport(t.id, { roundTripKm: !t.roundTripKm })}>往復</Chip>
-            <span style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>{yen(transportItemTotal(t))}</span>
+            <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 700 }}>{yen(transportItemTotal(t))}</span>
           </div>
         </div>
       ))}
       <button onClick={addTransport} style={addBtn}>＋ 燃料費を追加</button>
       {transports.length > 0 && (
-        <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>燃料費 小計 {yen(transportsTotal(transports))}</div>
+        <div style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>燃料費 小計 {yen(transportsTotal(transports))}</div>
       )}
       </FoldSection>
 
@@ -1896,15 +1961,15 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
         <div key={h.id} style={box}>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input value={h.fromIC || ""} onChange={(e) => updHighway(h.id, { fromIC: e.target.value })} placeholder="〇〇" style={{ ...numInput, flex: "1 1 60px" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC〜</span>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>IC〜</span>
             <input value={h.toIC || ""} onChange={(e) => updHighway(h.id, { toIC: e.target.value })} placeholder="〇〇" style={{ ...numInput, flex: "1 1 60px" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC</span>
-            <button onClick={() => delHighway(h.id)} style={relSmallBtn}><Trash2 size={15} color="#8A8F9C" /></button>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>IC</span>
+            <button onClick={() => delHighway(h.id)} style={relSmallBtn}><Trash2 size={15} color="var(--text3)" /></button>
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
             <input type="text" inputMode="numeric" placeholder="片道の金額" value={h.amount || ""} onChange={(e) => updHighway(h.id, { amount: digits(e.target.value) })} style={numInput} />
             <Chip active={!!h.roundTrip} onClick={() => updHighway(h.id, { roundTrip: !h.roundTrip })}>往復</Chip>
-            <span style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700 }}>{yen(highwayItemTotal(h))}</span>
+            <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 700 }}>{yen(highwayItemTotal(h))}</span>
           </div>
         </div>
       ))}
@@ -1928,13 +1993,13 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
             onChange={(ev) => updExpense(e.id, { amount: Number(digits(ev.target.value) || 0) })}
             style={{ ...inputStyle, width: 90, flexShrink: 0, boxSizing: "border-box", textAlign: "right" }}
           />
-          <span style={{ color: "#8A8F9C", fontSize: 11 }}>円</span>
-          <button onClick={() => delExpense(e.id)} style={relSmallBtn}><Trash2 size={15} color="#8A8F9C" /></button>
+          <span style={{ color: "var(--text3)", fontSize: 11 }}>円</span>
+          <button onClick={() => delExpense(e.id)} style={relSmallBtn}><Trash2 size={15} color="var(--text3)" /></button>
         </div>
         {e.label.trim() && !expenseLabelPresets.includes(e.label.trim()) && (
           <button
             onClick={() => setExpenseLabelPresets([...expenseLabelPresets, e.label.trim()])}
-            style={{ background: "none", border: "none", color: "#F5A623", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0" }}
+            style={{ background: "none", border: "none", color: "var(--accentText)", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0" }}
           >
             ＋「{e.label.trim()}」を諸経費のプリセットに登録
           </button>
@@ -1942,7 +2007,7 @@ function QuickCostModal({ job, onClose, onSave, expenseLabelPresets, setExpenseL
         </div>
       ))}
       {expenses.length > 0 && (
-        <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>諸経費 小計 {yen(expensesTotal(expenses))}</div>
+        <div style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, textAlign: "right", marginTop: 6 }}>諸経費 小計 {yen(expensesTotal(expenses))}</div>
       )}
       </FoldSection>
 
@@ -1955,7 +2020,7 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   const [text, setText] = useState("");
   return (
     <Modal onClose={onClose}>
-      <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場を選ぶ</div>
+      <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場を選ぶ</div>
       {sitePresets.length > 0 ? (
         <RecentPresetChips
           items={sitePresets}
@@ -1964,7 +2029,7 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
           )}
         />
       ) : (
-        <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 8 }}>まだ現場名のプリセットがありません。下に直接入力できます。</div>
+        <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 8 }}>まだ現場名のプリセットがありません。下に直接入力できます。</div>
       )}
       <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 6 }}>
         <input
@@ -1988,9 +2053,12 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
+  const [startTime, setStartTime] = useState(job.startTime || "");
+  const [endTime, setEndTime] = useState(job.endTime || "");
+  const [autoOtNote, setAutoOtNote] = useState("");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
   const [contactName, setContactName] = useState(job.contactName || "");
   const [contactPhone, setContactPhone] = useState(job.contactPhone || "");
@@ -2210,10 +2278,23 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
     taxEnabled: p.taxEnabled, taxRate: Number(p.taxRateStr || 0),
   });
   const buildJob = () => ({
+    startTime, endTime,
     company, site, siteAddress, contactName, contactPhone, personName, ninku: Number(ninku), overtimeMode, overtimeMin, overtimeRatePerHour, overtimeAmount,
     expenses, transports, highways, extraPeople: extraPeople.map(buildStoredPerson), memo,
     taxEnabled, taxRate: Number(taxRateStr || 0),
   });
+  // 終了時刻を入れた時、定時を過ぎた分を残業(時間)に自動で入れる(設定でONの時だけ)
+  const changeEndTime = (v) => {
+    setEndTime(v);
+    if (!autoOvertime || !autoOvertime.enabled) return;
+    const e = toMin(v);
+    const base = toMin(autoOvertime.endOfDay);
+    if (e === null || base === null) return;
+    const diff = Math.max(0, e - base);
+    setOvertimeMode("time");
+    setOvertimeMinStr(diff > 0 ? String(diff) : "");
+    setAutoOtNote(diff > 0 ? `定時${autoOvertime.endOfDay}を過ぎた${diff % 60 === 0 ? diff / 60 + "時間" : (diff / 60).toFixed(1) + "時間"}を残業に入れました` : "定時までなので残業は0にしました");
+  };
   const save = () => {
     if (site.trim() && siteAddress.trim()) setSiteAddresses((prev) => ({ ...(prev || {}), [site.trim()]: siteAddress.trim() }));
     onSave([buildJob()]);
@@ -2315,17 +2396,17 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
           <div>
-            <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>{m}月{d}日 の仕事を入力</div>
-            <div style={{ color: "#6B7280", fontSize: 11 }}>{y}年</div>
+            <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>{m}月{d}日 の仕事を入力</div>
+            <div style={{ color: "var(--text4)", fontSize: 11 }}>{y}年</div>
           </div>
         </div>
 
-        <Section collapsible label="会社">
+        <Section collapsible label="会社" tour="job-company">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingCompanies} onClick={() => setEditingCompanies((v) => !v)} />
           </div>
@@ -2362,8 +2443,24 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           </div>
         </Section>
 
+        <Section collapsible label="時間（請求書には載りません）">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="time" value={startTime} onChange={(e) => setStartTime(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
+            <span style={{ color: "var(--text3)", fontSize: 14 }}>〜</span>
+            <input type="time" value={endTime} onChange={(e) => changeEndTime(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
+          </div>
+          {(startTime || endTime) && (
+            <button onClick={() => { setStartTime(""); setEndTime(""); setAutoOtNote(""); }} style={{ marginTop: 8, background: "none", border: "none", color: "var(--text3)", fontSize: 12, textDecoration: "underline", cursor: "pointer", padding: 0 }}>時間を消す</button>
+          )}
+          <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 6, lineHeight: 1.6 }}>
+            終了は空でもOK。カレンダーの表示や、ロック画面の予定に使います。
+            {autoOvertime && autoOvertime.enabled ? `（定時${autoOvertime.endOfDay}より後の終了時刻を入れると、残業に自動で入ります）` : ""}
+          </div>
+          {autoOtNote && <div style={{ color: "var(--green)", fontSize: 12, marginTop: 6 }}>{autoOtNote}</div>}
+        </Section>
+
         <Section collapsible label="担当者（任意）">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8 }}>
             関係先ノートに登録した人から選べます（会社枠の担当者は、この仕事の会社名が一致した時だけ出ます）
           </div>
           {contactOptions.length > 0 && (
@@ -2429,7 +2526,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           />
           {ninku && !ninkuPresets.includes(Number(ninku)) && <PresetPrompt label={`「${yen(ninku)}」をプリセットに追加する？`} onYes={registerNinkuPreset} />}
           <ManualInput placeholder="金額を直接入力" value={ninku === 0 ? "" : String(ninku)} onChange={(v) => setNinku(v.replace(/[^0-9]/g, ""))} numeric />
-          {ninkuTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(ninkuTaxYen)}</div>}
+          {ninkuTaxYen !== null && <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(ninkuTaxYen)}</div>}
         </Section>
 
         <Section collapsible label="残業代">
@@ -2440,7 +2537,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           {overtimeMode === "time" && (
             <div style={{ marginTop: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                <span style={{ color: "#8A8F9C", fontSize: 11 }}>時給プリセット</span>
+                <span style={{ color: "var(--text3)", fontSize: 11 }}>時給プリセット</span>
                 {overtimeRatePresets.length > 0 && <EditToggleButton editing={editingOvertimeRate} onClick={() => setEditingOvertimeRate((v) => !v)} />}
               </div>
               <RecentPresetChips
@@ -2467,13 +2564,13 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           ) : (
             <ManualInput placeholder="残業代の金額" value={overtimeManual === 0 ? "" : String(overtimeManual)} onChange={(v) => setOvertimeManual(v.replace(/[^0-9]/g, ""))} numeric />
           )}
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 6 }}>→ 残業代 {yen(overtimeAmount)}</div>
-          {overtimeTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 4 }}>→ 消費税 {yen(overtimeTaxYen)}</div>}
+          <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 6 }}>→ 残業代 {yen(overtimeAmount)}</div>
+          {overtimeTaxYen !== null && <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 4 }}>→ 消費税 {yen(overtimeTaxYen)}</div>}
         </Section>
 
         <Section collapsible label="燃料費">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <div style={{ color: "#8A8F9C", fontSize: 11 }}>ルートを選ぶ（距離も一緒に入ります）</div>
+            <div style={{ color: "var(--text3)", fontSize: 11 }}>ルートを選ぶ（距離も一緒に入ります）</div>
             {routes.length > 0 && <EditToggleButton editing={editingRoutes} onClick={() => setEditingRoutes((v) => !v)} />}
           </div>
           <RecentPresetChips
@@ -2491,7 +2588,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           {transports.length > 0 && (
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
               {transports.map((t) => (
-                <div key={t.id} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12 }}>
+                <div key={t.id} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
                     <input
                       value={t.memo}
@@ -2500,7 +2597,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                       style={{ ...inputStyle, flex: 1, boxSizing: "border-box" }}
                     />
                     <button onClick={() => requestItemDelete(`燃料費「${t.memo || "移動"}」`, () => removeTransport(t.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                      <Trash2 size={15} color="#5A5F6B" />
+                      <Trash2 size={15} color="var(--text4)" />
                     </button>
                   </div>
 
@@ -2515,11 +2612,11 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                   <div style={{ marginTop: 8 }}>
                     <Chip active={t.roundTripKm} onClick={() => updateTransport(t.id, { roundTripKm: !t.roundTripKm })}>往復{t.roundTripKm ? "（×2）✓" : ""}</Chip>
                   </div>
-                  <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6 }}>
+                  <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 6 }}>
                     → {t.km || 0}km × {t.ratePerKm || 0}円{t.roundTripKm ? " × 往復" : ""} = {yen(Number(t.km || 0) * Number(t.ratePerKm || 0) * (t.roundTripKm ? 2 : 1))}
                   </div>
 
-                  <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
+                  <div style={{ color: "var(--accentText)", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
                     小計 {yen(transportItemTotal(t))}
                   </div>
                 </div>
@@ -2529,7 +2626,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
           <button
             onClick={() => addTransport("")}
-            style={{ marginTop: 12, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px", color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            style={{ marginTop: 12, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px", color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
           >
             <Plus size={14} /> 燃料費を追加する
           </button>
@@ -2537,7 +2634,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
         <Section collapsible label="高速代">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <div style={{ color: "#8A8F9C", fontSize: 11 }}>プリセットを選ぶ（金額も一緒に入ります）</div>
+            <div style={{ color: "var(--text3)", fontSize: 11 }}>プリセットを選ぶ（金額も一緒に入ります）</div>
             {highwayPresets.length > 0 && <EditToggleButton editing={editingHighwayPresets} onClick={() => setEditingHighwayPresets((v) => !v)} />}
           </div>
           <RecentPresetChips
@@ -2555,7 +2652,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           {highways.length > 0 && (
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
               {highways.map((h) => (
-                <div key={h.id} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12 }}>
+                <div key={h.id} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
                     <input
                       value={h.fromIC || ""}
@@ -2563,16 +2660,16 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                       placeholder="〇〇"
                       style={{ ...inputStyle, width: 80, boxSizing: "border-box" }}
                     />
-                    <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC〜</span>
+                    <span style={{ color: "var(--text3)", fontSize: 12 }}>IC〜</span>
                     <input
                       value={h.toIC || ""}
                       onChange={(e) => updateHighway(h.id, { toIC: e.target.value })}
                       placeholder="〇〇"
                       style={{ ...inputStyle, width: 80, boxSizing: "border-box" }}
                     />
-                    <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC</span>
+                    <span style={{ color: "var(--text3)", fontSize: 12 }}>IC</span>
                     <button onClick={() => requestItemDelete(`高速代「${h.fromIC || ""}IC〜${h.toIC || ""}IC」`, () => removeHighway(h.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2, marginLeft: "auto" }}>
-                      <Trash2 size={15} color="#5A5F6B" />
+                      <Trash2 size={15} color="var(--text4)" />
                     </button>
                   </div>
                   <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
@@ -2581,7 +2678,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                     </LabeledField>
                     <Chip active={h.roundTrip} onClick={() => updateHighway(h.id, { roundTrip: !h.roundTrip })}>往復{h.roundTrip ? "（×2）✓" : ""}</Chip>
                   </div>
-                  <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
+                  <div style={{ color: "var(--accentText)", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
                     小計 {yen(highwayItemTotal(h))}
                   </div>
                 </div>
@@ -2591,14 +2688,14 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
           <button
             onClick={() => addHighway("")}
-            style={{ marginTop: 12, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px", color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            style={{ marginTop: 12, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px", color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
           >
             <Plus size={14} /> 高速代を追加する
           </button>
         </Section>
 
         <Section collapsible label="諸経費">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8 }}>タップですぐ追加（人工・残業代を含め、下のリストで自由に編集できます）</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8 }}>タップですぐ追加（人工・残業代を含め、下のリストで自由に編集できます）</div>
           <ChipRow>
             {expenseLabelPresets.map((label) => (
               <Chip key={label} onClick={() => addExpenseQuick(label)}>{label}</Chip>
@@ -2609,7 +2706,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           {expenses.length > 0 && (
             <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
               {expenses.map((e) => (
-                <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
+                <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
                   <input
                     value={e.label}
                     onChange={(ev) => updateExpenseLabel(e.id, ev.target.value)}
@@ -2621,39 +2718,39 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                     onChange={(ev) => updateExpenseAmount(e.id, ev.target.value)}
                     style={{ ...inputStyle, width: 80, flexShrink: 0, boxSizing: "border-box", textAlign: "right" }}
                   />
-                  <span style={{ color: "#8A8F9C", fontSize: 11 }}>円</span>
+                  <span style={{ color: "var(--text3)", fontSize: 11 }}>円</span>
                   <button onClick={() => requestItemDelete(`諸経費「${e.label || "項目"}」`, () => removeExpense(e.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                    <Trash2 size={14} color="#8A8F9C" />
+                    <Trash2 size={14} color="var(--text3)" />
                   </button>
                 </div>
               ))}
-              <div style={{ color: "#8FD19E", fontSize: 12, fontWeight: 700, textAlign: "right" }}>小計 {yen(expensesSum)}</div>
+              <div style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, textAlign: "right" }}>小計 {yen(expensesSum)}</div>
             </div>
           )}
-          {expensesTaxYen !== null && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(expensesTaxYen)}</div>}
+          {expensesTaxYen !== null && <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 8 }}>→ 消費税 {yen(expensesTaxYen)}</div>}
         </Section>
 
         <Section collapsible label="消費税">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 8, lineHeight: 1.6 }}>ONにすると「{taxTargetsLabel}」に消費税がかかります（対象の項目は設定で変えられます）</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8, lineHeight: 1.6 }}>ONにすると「{taxTargetsLabel}」に消費税がかかります（対象の項目は設定で変えられます）</div>
           <Chip active={taxEnabled} onClick={() => setTaxEnabled((v) => !v)}>消費税をかける{taxEnabled ? "✓" : ""}</Chip>
           {taxEnabled && (
             <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10 }}>
               <input type="text" inputMode="numeric" value={taxRateStr} onChange={(e) => setTaxRateStr(e.target.value.replace(/[^0-9]/g, ""))} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
-              <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 消費税 {yen(mainTax)}</span>
+              <span style={{ color: "var(--text3)", fontSize: 12 }}>% → 消費税 {yen(mainTax)}</span>
             </div>
           )}
         </Section>
 
         {extraPeople.map((p, idx) => (
-          <div key={p.id} style={{ marginTop: 18, background: "#20242E", border: "1px solid #F5A623", borderRadius: 14, padding: 14 }}>
+          <div key={p.id} style={{ marginTop: 18, background: "var(--card2)", border: "1px solid #F5A623", borderRadius: 14, padding: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800 }}>追加の人（{idx + 2}人目）・会社/現場は共通</div>
+              <div style={{ color: "var(--accentText)", fontSize: 13, fontWeight: 800 }}>追加の人（{idx + 2}人目）・会社/現場は共通</div>
               <button onClick={() => requestItemDelete(`追加の人「${p.name || "名前未設定"}」`, () => removePerson(p.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                <Trash2 size={15} color="#8A8F9C" />
+                <Trash2 size={15} color="var(--text3)" />
               </button>
             </div>
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>名前（任意）</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>名前（任意）</div>
             {namePresets.length > 0 && (
               <ChipRow>
                 {namePresets.map((n) => (
@@ -2666,7 +2763,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
               <PresetPrompt label={`「${p.name}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, p.name])} />
             )}
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工</div>
             <RecentPresetChips
               items={ninkuPresets}
               renderItem={(v) => (
@@ -2675,7 +2772,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             />
             <ManualInput placeholder="金額を直接入力" value={p.ninku === 0 ? "" : String(p.ninku)} onChange={(v) => updatePerson(p.id, { ninku: v.replace(/[^0-9]/g, "") })} numeric />
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>残業代</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>残業代</div>
             <ChipRow>
               <Chip active={p.overtimeMode === "time"} onClick={() => updatePerson(p.id, { overtimeMode: "time" })}>時間で計算</Chip>
               <Chip active={p.overtimeMode === "manual"} onClick={() => updatePerson(p.id, { overtimeMode: "manual" })}>金額を直接入力</Chip>
@@ -2702,9 +2799,9 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             ) : (
               <ManualInput placeholder="残業代の金額" value={p.overtimeManual === 0 ? "" : String(p.overtimeManual)} onChange={(v) => updatePerson(p.id, { overtimeManual: Number(v.replace(/[^0-9]/g, "") || 0) })} numeric />
             )}
-            <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6 }}>→ 残業代 {yen(personOvertimeAmount(p))}</div>
+            <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 6 }}>→ 残業代 {yen(personOvertimeAmount(p))}</div>
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>燃料費</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>燃料費</div>
             <ChipRow>
               {routes.filter((r) => r.label).map((r) => (
                 <Chip key={r.id} onClick={() => addPersonTransport(p.id, r.label, r.km)}>{r.label}{r.km ? `（${r.km}km）` : ""}</Chip>
@@ -2713,11 +2810,11 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             {p.transports.length > 0 && (
               <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
                 {p.transports.map((t) => (
-                  <div key={t.id} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: 10 }}>
+                  <div key={t.id} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: 10 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
                       <input value={t.memo} onChange={(e) => updatePersonTransport(p.id, t.id, { memo: e.target.value })} placeholder="行き先メモ" style={{ ...inputStyle, flex: 1, boxSizing: "border-box" }} />
                       <button onClick={() => requestItemDelete(`燃料費「${t.memo || "移動"}」`, () => removePersonTransport(p.id, t.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                        <Trash2 size={14} color="#5A5F6B" />
+                        <Trash2 size={14} color="var(--text4)" />
                       </button>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -2731,22 +2828,22 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                     <div style={{ marginTop: 8 }}>
                       <Chip active={t.roundTripKm} onClick={() => updatePersonTransport(p.id, t.id, { roundTripKm: !t.roundTripKm })}>往復{t.roundTripKm ? "（×2）✓" : ""}</Chip>
                     </div>
-                    <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6 }}>
+                    <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 6 }}>
                       → {t.km || 0}km × {t.ratePerKm || 0}円{t.roundTripKm ? " × 往復" : ""} = {yen(Number(t.km || 0) * Number(t.ratePerKm || 0) * (t.roundTripKm ? 2 : 1))}
                     </div>
-                    <div style={{ color: "#F5A623", fontSize: 12, fontWeight: 800, textAlign: "right", marginTop: 8 }}>小計 {yen(transportItemTotal(t))}</div>
+                    <div style={{ color: "var(--accentText)", fontSize: 12, fontWeight: 800, textAlign: "right", marginTop: 8 }}>小計 {yen(transportItemTotal(t))}</div>
                   </div>
                 ))}
               </div>
             )}
             <button
               onClick={() => addPersonTransport(p.id, "")}
-              style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 10, padding: "9px", color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+              style={{ marginTop: 8, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 10, padding: "9px", color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
             >
               <Plus size={13} /> 燃料費を追加する
             </button>
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>高速代</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>高速代</div>
             <ChipRow>
               {highwayPresets.map((h) => (
                 <Chip key={h.id} onClick={() => addPersonHighway(p.id, h.fromIC, h.toIC, h.amount)}>{h.fromIC}IC〜{h.toIC}IC{h.amount ? `（${yen(h.amount)}）` : ""}</Chip>
@@ -2755,14 +2852,14 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             {p.highways.length > 0 && (
               <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
                 {p.highways.map((h) => (
-                  <div key={h.id} style={{ background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: 10 }}>
+                  <div key={h.id} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: 10 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
                       <input value={h.fromIC || ""} onChange={(e) => updatePersonHighway(p.id, h.id, { fromIC: e.target.value })} placeholder="〇〇" style={{ ...inputStyle, width: 80, boxSizing: "border-box" }} />
-                      <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC〜</span>
+                      <span style={{ color: "var(--text3)", fontSize: 12 }}>IC〜</span>
                       <input value={h.toIC || ""} onChange={(e) => updatePersonHighway(p.id, h.id, { toIC: e.target.value })} placeholder="〇〇" style={{ ...inputStyle, width: 80, boxSizing: "border-box" }} />
-                      <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC</span>
+                      <span style={{ color: "var(--text3)", fontSize: 12 }}>IC</span>
                       <button onClick={() => requestItemDelete(`高速代「${h.fromIC || ""}IC〜${h.toIC || ""}IC」`, () => removePersonHighway(p.id, h.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2, marginLeft: "auto" }}>
-                        <Trash2 size={14} color="#5A5F6B" />
+                        <Trash2 size={14} color="var(--text4)" />
                       </button>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
@@ -2771,19 +2868,19 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
                       </LabeledField>
                       <Chip active={h.roundTrip} onClick={() => updatePersonHighway(p.id, h.id, { roundTrip: !h.roundTrip })}>往復{h.roundTrip ? "（×2）✓" : ""}</Chip>
                     </div>
-                    <div style={{ color: "#F5A623", fontSize: 12, fontWeight: 800, textAlign: "right", marginTop: 8 }}>小計 {yen(highwayItemTotal(h))}</div>
+                    <div style={{ color: "var(--accentText)", fontSize: 12, fontWeight: 800, textAlign: "right", marginTop: 8 }}>小計 {yen(highwayItemTotal(h))}</div>
                   </div>
                 ))}
               </div>
             )}
             <button
               onClick={() => addPersonHighway(p.id, "")}
-              style={{ marginTop: 8, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 10, padding: "9px", color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+              style={{ marginTop: 8, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 10, padding: "9px", color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
             >
               <Plus size={13} /> 高速代を追加する
             </button>
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>諸経費</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>諸経費</div>
             <ChipRow>
               {expenseLabelPresets.map((label) => (
                 <Chip key={label} onClick={() => addPersonExpense(p.id, label)}>{label}</Chip>
@@ -2793,28 +2890,28 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             {p.expenses.length > 0 && (
               <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
                 {p.expenses.map((e) => (
-                  <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
+                  <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 6, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 10px", flexWrap: "wrap" }}>
                     <input value={e.label} onChange={(ev) => updatePersonExpense(p.id, e.id, { label: ev.target.value })} style={{ ...inputStyle, flex: "1 1 70px", minWidth: 0, background: "transparent", border: "none", padding: "2px 0" }} />
                     <input type="text" inputMode="numeric" placeholder="0" value={e.amount === 0 ? "" : String(e.amount)} onChange={(ev) => updatePersonExpense(p.id, e.id, { amount: Number(ev.target.value.replace(/[^0-9]/g, "") || 0) })} style={{ ...inputStyle, width: 80, flexShrink: 0, boxSizing: "border-box", textAlign: "right" }} />
-                    <span style={{ color: "#8A8F9C", fontSize: 11 }}>円</span>
+                    <span style={{ color: "var(--text3)", fontSize: 11 }}>円</span>
                     <button onClick={() => requestItemDelete(`諸経費「${e.label || "項目"}」`, () => removePersonExpense(p.id, e.id))} style={{ background: "none", border: "none", cursor: "pointer", padding: 2 }}>
-                      <Trash2 size={13} color="#8A8F9C" />
+                      <Trash2 size={13} color="var(--text3)" />
                     </button>
                   </div>
                 ))}
               </div>
             )}
 
-            <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>消費税</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "14px 0 6px" }}>消費税</div>
             <Chip active={p.taxEnabled} onClick={() => updatePerson(p.id, { taxEnabled: !p.taxEnabled })}>消費税をかける{p.taxEnabled ? "✓" : ""}</Chip>
             {p.taxEnabled && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
                 <input type="text" inputMode="numeric" value={p.taxRateStr} onChange={(e) => updatePerson(p.id, { taxRateStr: e.target.value.replace(/[^0-9]/g, "") })} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
-                <span style={{ color: "#8A8F9C", fontSize: 12 }}>% → 消費税 {yen(personTaxAmount(p))}</span>
+                <span style={{ color: "var(--text3)", fontSize: 12 }}>% → 消費税 {yen(personTaxAmount(p))}</span>
               </div>
             )}
 
-            <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
+            <div style={{ color: "var(--accentText)", fontSize: 13, fontWeight: 800, textAlign: "right", marginTop: 10 }}>
               小計 {yen(personTotal(p))}
             </div>
           </div>
@@ -2822,7 +2919,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
         <button
           onClick={addPerson}
-          style={{ marginTop: 14, width: "100%", background: "#242832", border: "1px dashed #F5A623", borderRadius: 12, padding: "12px", color: "#F5A623", fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, cursor: "pointer" }}
+          style={{ marginTop: 14, width: "100%", background: "var(--card)", border: "1px dashed #F5A623", borderRadius: 12, padding: "12px", color: "var(--accentText)", fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, cursor: "pointer" }}
         >
           <Plus size={15} />同じ現場でもう1人分を追加する
         </button>
@@ -2831,9 +2928,9 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
           <textarea value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="現場の内容など" style={{ ...inputStyle, width: "100%", minHeight: 60, resize: "vertical", boxSizing: "border-box" }} />
         </Section>
 
-        {company && ninku > 0 && !isDuplicateCombo && !comboSaved && (
-          <div style={{ marginTop: 14, display: "flex", alignItems: "center", justifyContent: "space-between", background: "#2A2E38", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px 12px" }}>
-            <span style={{ color: "#F5A623", fontSize: 12, fontWeight: 600 }}>この組み合わせをワンタップ用に登録する？</span>
+        {company && !isDuplicateCombo && !comboSaved && (
+          <div style={{ marginTop: 14, display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--card2)", border: "1px dashed #F5A623", borderRadius: 10, padding: "10px 12px" }}>
+            <span style={{ color: "var(--accentText)", fontSize: 12, fontWeight: 600 }}>この組み合わせをワンタップ用に登録する？</span>
             <button
               onClick={() => { onSaveCombo(buildJob()); setComboSaved(true); }}
               style={{ background: "#F5A623", border: "none", borderRadius: 6, padding: "5px 12px", fontSize: 11, fontWeight: 700, color: "#1C1F26", cursor: "pointer" }}
@@ -2842,7 +2939,7 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
             </button>
           </div>
         )}
-        {comboSaved && <div style={{ marginTop: 10, color: "#8FD19E", fontSize: 11 }}>✓ ワンタップ用に登録しました</div>}
+        {comboSaved && <div style={{ marginTop: 10, color: "var(--green)", fontSize: 11 }}>✓ ワンタップ用に登録しました</div>}
 
         <div style={{ marginTop: 18, background: "linear-gradient(135deg,#F5A623,#E8871E)", borderRadius: 14, padding: "14px 18px" }}>
           <div style={{ color: "#3A2A08", fontSize: 12, fontWeight: 700 }}>
@@ -2863,45 +2960,45 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
       {showAddCompany && (
         <Modal onClose={() => setShowAddCompany(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>会社を追加</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>会社を追加</div>
           <input autoFocus value={newCompanyName} onChange={(e) => setNewCompanyName(e.target.value)} placeholder="会社名" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addCompany} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
       {showAddSite && (
         <Modal onClose={() => setShowAddSite(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場名を追加</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場名を追加</div>
           <input autoFocus value={newSiteName} onChange={(e) => setNewSiteName(e.target.value)} placeholder="例: 〇〇マンション新築工事" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addSite} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
       {showAddName && (
         <Modal onClose={() => setShowAddName(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>名前を追加</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>名前を追加</div>
           <input autoFocus value={newPersonName} onChange={(e) => setNewPersonName(e.target.value)} placeholder="例: 山田" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addNamePresetDirect} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
       {showAddNinku && (
         <Modal onClose={() => setShowAddNinku(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>人工の金額を追加</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>人工の金額を追加</div>
           <input autoFocus type="number" value={newNinkuValue} onChange={(e) => setNewNinkuValue(e.target.value)} placeholder="例: 22000" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addNinku} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
       {showAddOvertimeRate && (
         <Modal onClose={() => setShowAddOvertimeRate(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>時給換算を追加</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>時給換算を追加</div>
           <input autoFocus type="number" value={newOvertimeRateValue} onChange={(e) => setNewOvertimeRateValue(e.target.value)} placeholder="例: 3000" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addOvertimeRatePreset} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
       {showAddExpense && (
         <Modal onClose={() => setShowAddExpense(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>諸経費を追加</div>
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 6 }}>項目名</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>諸経費を追加</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 6 }}>項目名</div>
           <input autoFocus value={newExpenseLabel} onChange={(e) => setNewExpenseLabel(e.target.value)} placeholder="例: 駐車場代" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額</div>
           <input type="text" inputMode="numeric" value={newExpenseAmount} onChange={(e) => setNewExpenseAmount(e.target.value.replace(/[^0-9]/g, ""))} placeholder="例: 500" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <div style={{ marginTop: 12 }}>
             <Chip active={saveExpenseLabelPreset} onClick={() => setSaveExpenseLabelPreset((v) => !v)}>次回からプリセットに登録する{saveExpenseLabelPreset ? "✓" : ""}</Chip>
@@ -2911,34 +3008,34 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
       )}
       {showAddExpenseForPerson !== null && (
         <Modal onClose={() => setShowAddExpenseForPerson(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>諸経費を追加</div>
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 6 }}>項目名</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>諸経費を追加</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 6 }}>項目名</div>
           <input autoFocus value={newPersonExpenseLabel} onChange={(e) => setNewPersonExpenseLabel(e.target.value)} placeholder="例: 駐車場代" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額</div>
           <input type="text" inputMode="numeric" value={newPersonExpenseAmount} onChange={(e) => setNewPersonExpenseAmount(e.target.value.replace(/[^0-9]/g, ""))} placeholder="例: 500" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addCustomPersonExpense} style={modalBtnStyle}>追加する</button>
         </Modal>
       )}
       {showAddRoute && (
         <Modal onClose={() => setShowAddRoute(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>ルートを登録</div>
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 6 }}>呼び名（例: 自宅→A社）</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>ルートを登録</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 6 }}>呼び名（例: 自宅→A社）</div>
           <input autoFocus value={newRouteMemo} onChange={(e) => setNewRouteMemo(e.target.value)} placeholder="例: 自宅→A社" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 12, marginBottom: 6 }}>距離(km)</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 12, marginBottom: 6 }}>距離(km)</div>
           <input type="text" inputMode="numeric" value={newRouteKm} onChange={(e) => setNewRouteKm(e.target.value.replace(/[^0-9.]/g, ""))} placeholder="例: 18" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={registerRoute} style={modalBtnStyle}>登録する</button>
         </Modal>
       )}
       {showAddHighwayPreset && (
         <Modal onClose={() => setShowAddHighwayPreset(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>高速代プリセットを登録</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>高速代プリセットを登録</div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <input autoFocus value={newHighwayFromIC} onChange={(e) => setNewHighwayFromIC(e.target.value)} placeholder="〇〇" style={{ ...inputStyle, width: 90, boxSizing: "border-box" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC〜</span>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>IC〜</span>
             <input value={newHighwayToIC} onChange={(e) => setNewHighwayToIC(e.target.value)} placeholder="〇〇" style={{ ...inputStyle, width: 90, boxSizing: "border-box" }} />
-            <span style={{ color: "#8A8F9C", fontSize: 12 }}>IC</span>
+            <span style={{ color: "var(--text3)", fontSize: 12 }}>IC</span>
           </div>
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額（片道）</div>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 12, marginBottom: 6 }}>金額（片道）</div>
           <input type="text" inputMode="numeric" value={newHighwayAmount} onChange={(e) => setNewHighwayAmount(e.target.value.replace(/[^0-9]/g, ""))} placeholder="例: 1500" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={registerHighwayPreset} style={modalBtnStyle}>登録する</button>
         </Modal>
@@ -2946,23 +3043,23 @@ function JobDetail({ dateKey, job, isNew, onSave, onBack, expenseLabelPresets, s
 
       {confirmDelete && (
         <Modal onClose={() => setConfirmDelete(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>「{confirmDelete.label}」をプリセットから削除します</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16 }}>「{confirmDelete.label}」をプリセットから削除します</div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmDelete(null)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
-            <button onClick={confirmDeleteNow} style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>削除する</button>
+            <button onClick={() => setConfirmDelete(null)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={confirmDeleteNow} style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>削除する</button>
           </div>
         </Modal>
       )}
       {confirmItemDelete && (
         <Modal onClose={() => setConfirmItemDelete(null)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>{confirmItemDelete.label}を削除します</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16 }}>{confirmItemDelete.label}を削除します</div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmItemDelete(null)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmItemDelete(null)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { confirmItemDelete.onConfirm(); setConfirmItemDelete(null); }}
-              style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
             >
               削除する
             </button>
@@ -2979,10 +3076,10 @@ function EditToggleButton({ editing, onClick }) {
     <button
       onClick={onClick}
       style={{
-        background: editing ? "#F5A623" : "#242832",
+        background: editing ? "#F5A623" : "var(--card)",
         border: "1px solid #F5A623",
         borderRadius: 8,
-        color: editing ? "#1C1F26" : "#F5A623",
+        color: editing ? "#1C1F26" : "var(--accentText)",
         fontSize: 11, fontWeight: 800, cursor: "pointer", padding: "5px 10px",
         display: "flex", alignItems: "center", gap: 4,
       }}
@@ -3001,7 +3098,7 @@ function ChipWithDelete({ editing, onDelete, children }) {
           onClick={onDelete}
           style={{
             position: "absolute", top: -8, right: -8, width: 22, height: 22, borderRadius: 11,
-            background: "#E85D5D", border: "2px solid #1C1F26", color: "#fff", fontSize: 13, fontWeight: 800,
+            background: "var(--red)", border: "2px solid var(--bg)", color: "var(--text)", fontSize: 13, fontWeight: 800,
             cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
           }}
         >
@@ -3019,10 +3116,12 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
   const [month, setMonth] = useState(initialMonth);
   const [selectedPreset, setSelectedPreset] = useState(comboPresets[0] || "custom");
   // ワンタップ登録がなくても、その場で会社と人工を選んで追加できる
+  const [bulkStart, setBulkStart] = useState("");
+  const [bulkEnd, setBulkEnd] = useState("");
   const [customCompany, setCustomCompany] = useState(companies[companies.length - 1] || "");
   const [customNinku, setCustomNinku] = useState(ninkuPresets[0] ? String(ninkuPresets[0]) : "");
   const customJob = { ...emptyJob(alwaysTaxEnabled, alwaysTaxRate), company: customCompany.trim(), ninku: Number(customNinku || 0) };
-  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() && Number(customNinku) > 0 ? customJob : null) : selectedPreset;
+  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() ? customJob : null) : selectedPreset;
   const [overrideSite, setOverrideSite] = useState(""); // 空なら現場名はプリセットのまま
   const [selectedDates, setSelectedDates] = useState([]); // ["2026-08-07", ...]
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
@@ -3048,7 +3147,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
     if (!effectivePreset || selectedDates.length === 0) return;
     const { id, ...job } = effectivePreset;
     const finalJob = overrideSite ? { ...job, site: overrideSite } : job;
-    onApply(selectedDates, { ...finalJob });
+    onApply(selectedDates, { ...finalJob, startTime: bulkStart, endTime: bulkEnd });
   };
 
   const selectedDatesWithData = selectedDates.filter((k) => (entries[k] || []).length > 0);
@@ -3056,11 +3155,11 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
   const modeTitle = mode === "add" ? "まとめて予定を追加" : mode === "delete" ? "まとめて予定を削除" : "まとめて消費税を設定";
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 100px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>{modeTitle}</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>{modeTitle}</div>
         </div>
 
         <ChipRow>
@@ -3072,7 +3171,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
 
         {mode === "add" && (
           <>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 追加する内容を選ぶ</div>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 追加する内容を選ぶ</div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: selectedPreset === "custom" ? 10 : 22 }}>
               {comboPresets.map((p) => (
                 <button
@@ -3080,9 +3179,9 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                   onClick={() => setSelectedPreset(p)}
                   style={{
                     padding: "10px 14px", borderRadius: 12,
-                    border: selectedPreset?.id === p.id ? "1.5px solid #F5A623" : "1px solid #333846",
-                    background: selectedPreset?.id === p.id ? "rgba(245,166,35,0.15)" : "#242832",
-                    color: selectedPreset?.id === p.id ? "#F5A623" : "#C7CBD4",
+                    border: selectedPreset?.id === p.id ? "1.5px solid #F5A623" : "1px solid var(--line)",
+                    background: selectedPreset?.id === p.id ? "rgba(245,166,35,0.15)" : "var(--card)",
+                    color: selectedPreset?.id === p.id ? "var(--accentText)" : "var(--text2)",
                     fontSize: 12, fontWeight: 700, cursor: "pointer", textAlign: "left",
                     display: "flex", flexDirection: "column", gap: 2,
                   }}
@@ -3096,33 +3195,33 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                 style={{
                   padding: "10px 14px", borderRadius: 12,
                   border: selectedPreset === "custom" ? "1.5px solid #F5A623" : "1px dashed #F5A623",
-                  background: selectedPreset === "custom" ? "rgba(245,166,35,0.15)" : "#242832",
-                  color: "#F5A623", fontSize: 12, fontWeight: 700, cursor: "pointer",
+                  background: selectedPreset === "custom" ? "rgba(245,166,35,0.15)" : "var(--card)",
+                  color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer",
                 }}
               >
                 ＋ 会社と人工を選んで追加
               </button>
             </div>
             {selectedPreset === "custom" && (
-              <div style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 12, marginBottom: 22 }}>
-                <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>会社</div>
+              <div style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12, marginBottom: 22 }}>
+                <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>会社</div>
                 {companies.length > 0 && (
                   <RecentPresetChips items={companies} renderItem={(c) => <Chip key={c} active={customCompany === c} onClick={() => setCustomCompany(c)}>{c}</Chip>} />
                 )}
                 <ManualInput placeholder="会社名を入力" value={customCompany} onChange={setCustomCompany} />
-                <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工（1日あたり）</div>
+                <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工（1日あたり）</div>
                 <RecentPresetChips items={ninkuPresets} renderItem={(v) => <Chip key={v} active={Number(customNinku) === v} onClick={() => setCustomNinku(String(v))}>{yen(v)}</Chip>} />
                 <ManualInput placeholder="金額を入力" value={customNinku} onChange={(v) => setCustomNinku(v.replace(/[^0-9]/g, ""))} numeric />
-                <div style={{ color: "#6B7280", fontSize: 11, marginTop: 8 }}>現場名や残業などは、追加したあと各日の画面で直せます。</div>
+                <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 8, lineHeight: 1.6 }}>人工は0円（空）でもOK。自分の会社の予定など、請求しない予定は0円で入れると請求書には載りません。現場名や残業などは、追加したあと各日の画面で直せます。</div>
               </div>
             )}
 
             {sitePresets.length > 0 && (
               <>
-                <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
+                <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
                   ② 現場名を変更する（任意）
                 </div>
-                <div style={{ color: "#5A5F6B", fontSize: 11, marginBottom: 8 }}>
+                <div style={{ color: "var(--text4)", fontSize: 11, marginBottom: 8 }}>
                   選ぶと、選択した内容の現場名をまとめて上書きします。選ばなければプリセットの現場名のままです。
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 22 }}>
@@ -3136,12 +3235,19 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                 </div>
               </>
             )}
+
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>時間（任意・請求書には載りません）</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 22 }}>
+              <input type="time" value={bulkStart} onChange={(e) => setBulkStart(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
+              <span style={{ color: "var(--text3)", fontSize: 14 }}>〜</span>
+              <input type="time" value={bulkEnd} onChange={(e) => setBulkEnd(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
+            </div>
           </>
         )}
 
         {mode === "tax" && (
           <>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 消費税の設定を選ぶ</div>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 消費税の設定を選ぶ</div>
             <ChipRow>
               <Chip active={bulkTaxEnabled} onClick={() => setBulkTaxEnabled(true)}>消費税をかける</Chip>
               <Chip active={!bulkTaxEnabled} onClick={() => setBulkTaxEnabled(false)}>消費税を適用しない（解除）</Chip>
@@ -3149,10 +3255,10 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
             {bulkTaxEnabled && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 10, marginBottom: 22 }}>
                 <input type="text" inputMode="numeric" value={bulkTaxRateStr} onChange={(e) => setBulkTaxRateStr(e.target.value.replace(/[^0-9]/g, ""))} style={{ ...inputStyle, width: 70, boxSizing: "border-box" }} />
-                <span style={{ color: "#8A8F9C", fontSize: 12 }}>%</span>
+                <span style={{ color: "var(--text3)", fontSize: 12 }}>%</span>
               </div>
             )}
-            <p style={{ color: "#5A5F6B", fontSize: 11, marginBottom: 8 }}>
+            <p style={{ color: "var(--text4)", fontSize: 11, marginBottom: 8 }}>
               選んだ日付のすべての仕事（追加の人も含む）に、この設定を一括で反映します。
             </p>
           </>
@@ -3160,23 +3266,23 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
 
         {(mode === "delete" || mode === "tax" || mode === "add") && (
           <>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
               {mode === "delete" ? "削除したい日付を選ぶ" : mode === "tax" ? "② 設定したい日付を選ぶ" : `${sitePresets.length > 0 ? "③" : "②"} 日付を選ぶ`}（{selectedDates.length}件選択中）
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "#242832", borderRadius: 14, padding: "10px 14px", marginBottom: 12, border: "1px solid #333846" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--card)", borderRadius: 14, padding: "10px 14px", marginBottom: 12, border: "1px solid var(--line)" }}>
               <button onClick={() => changeMonth(-1)} style={iconBtnStyle}><ChevronLeft size={20} color="#F5A623" /></button>
-              <div style={{ color: "#fff", fontSize: 16, fontWeight: 700 }}>{year}年 {month}月</div>
+              <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 700 }}>{year}年 {month}月</div>
               <button onClick={() => changeMonth(1)} style={iconBtnStyle}><ChevronRight size={20} color="#F5A623" /></button>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", marginBottom: 6 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7,minmax(0,1fr))", marginBottom: 6 }}>
               {["日", "月", "火", "水", "木", "金", "土"].map((d, i) => (
-                <div key={d} style={{ textAlign: "center", fontSize: 11, color: i === 0 ? "#E85D5D" : i === 6 ? "#5D9CE8" : "#8A8F9C", fontWeight: 700 }}>{d}</div>
+                <div key={d} style={{ textAlign: "center", fontSize: 11, color: i === 0 ? "var(--red)" : i === 6 ? "var(--blue)" : "var(--text3)", fontWeight: 700 }}>{d}</div>
               ))}
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 6 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7,minmax(0,1fr))", gap: 6 }}>
               {Array.from({ length: firstWeekday }).map((_, i) => <div key={"empty" + i} />)}
               {Array.from({ length: daysInMonth }).map((_, i) => {
                 const day = i + 1;
@@ -3188,10 +3294,10 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                     key={day}
                     onClick={() => toggleDate(k)}
                     style={{
-                      aspectRatio: "1", borderRadius: 10,
-                      border: isSelected ? "1.5px solid #F5A623" : "1px solid #2E323C",
-                      background: isSelected ? "#F5A623" : hasExisting ? "#2E3A2E" : "#242832",
-                      color: isSelected ? "#1C1F26" : "#C7CBD4",
+                      aspectRatio: "1", borderRadius: 10, width: "100%", minWidth: 0, padding: 0, boxSizing: "border-box",
+                      border: isSelected ? "1.5px solid #F5A623" : "1px solid var(--line)",
+                      background: isSelected ? "#F5A623" : hasExisting ? "var(--cellData)" : "var(--card)",
+                      color: isSelected ? "#1C1F26" : "var(--text2)",
                       display: "flex", alignItems: "center", justifyContent: "center",
                       cursor: "pointer", fontSize: 13, fontWeight: isSelected ? 800 : 600,
                     }}
@@ -3202,15 +3308,15 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
               })}
             </div>
             {mode === "add" ? (
-              <p style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10 }}>
+              <p style={{ color: "var(--text4)", fontSize: 11, marginTop: 10 }}>
                 緑っぽい日はすでに入力がある日です。選択すると追加で登録されます（上書きではありません）。
               </p>
             ) : mode === "delete" ? (
-              <p style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10 }}>
+              <p style={{ color: "var(--text4)", fontSize: 11, marginTop: 10 }}>
                 緑っぽい日は入力がある日です。選んだ日付の予定はすべて削除されます（一部だけ消すことはできません）。
               </p>
             ) : (
-              <p style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10 }}>
+              <p style={{ color: "var(--text4)", fontSize: 11, marginTop: 10 }}>
                 緑っぽい日は入力がある日です。選んだ日付のすべての仕事に、上で選んだ消費税設定が一括で反映されます。
               </p>
             )}
@@ -3219,34 +3325,34 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
       </div>
 
       {mode === "add" && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#1C1F26", borderTop: "1px solid #333846", padding: "12px 16px" }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--bg)", borderTop: "1px solid var(--line)", padding: "12px 16px" }}>
           <div style={{ maxWidth: 480, margin: "0 auto" }}>
             <button
               onClick={apply}
               disabled={!effectivePreset || selectedDates.length === 0}
               style={{
                 width: "100%", border: "none", borderRadius: 12, padding: "14px",
-                background: effectivePreset && selectedDates.length > 0 ? "#F5A623" : "#3A3F4A",
-                color: effectivePreset && selectedDates.length > 0 ? "#1C1F26" : "#6B7280",
+                background: effectivePreset && selectedDates.length > 0 ? "#F5A623" : "var(--chip)",
+                color: effectivePreset && selectedDates.length > 0 ? "#1C1F26" : "var(--text4)",
                 fontSize: 15, fontWeight: 800, cursor: effectivePreset && selectedDates.length > 0 ? "pointer" : "not-allowed",
               }}
             >
-              {!effectivePreset ? "会社と人工を選んでください" : selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
+              {!effectivePreset ? "会社名を入れてください" : selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
             </button>
           </div>
         </div>
       )}
 
       {mode === "delete" && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#1C1F26", borderTop: "1px solid #333846", padding: "12px 16px" }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--bg)", borderTop: "1px solid var(--line)", padding: "12px 16px" }}>
           <div style={{ maxWidth: 480, margin: "0 auto" }}>
             <button
               onClick={() => setConfirmBulkDelete(true)}
               disabled={selectedDatesWithData.length === 0}
               style={{
                 width: "100%", border: "none", borderRadius: 12, padding: "14px",
-                background: selectedDatesWithData.length > 0 ? "#E85D5D" : "#3A3F4A",
-                color: selectedDatesWithData.length > 0 ? "#fff" : "#6B7280",
+                background: selectedDatesWithData.length > 0 ? "var(--red)" : "var(--chip)",
+                color: selectedDatesWithData.length > 0 ? "var(--text)" : "var(--text4)",
                 fontSize: 15, fontWeight: 800, cursor: selectedDatesWithData.length > 0 ? "pointer" : "not-allowed",
               }}
             >
@@ -3258,15 +3364,15 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
 
       {confirmBulkDelete && (
         <Modal onClose={() => setConfirmBulkDelete(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>削除しますか？</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16 }}>
             選んだ{selectedDatesWithData.length}件の日付の予定を、すべて削除します。この操作は元に戻せません。
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmBulkDelete(false)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmBulkDelete(false)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { onBulkDelete(selectedDatesWithData); setConfirmBulkDelete(false); }}
-              style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
             >
               削除する
             </button>
@@ -3275,15 +3381,15 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
       )}
 
       {mode === "tax" && (
-        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "#1C1F26", borderTop: "1px solid #333846", padding: "12px 16px" }}>
+        <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: "var(--bg)", borderTop: "1px solid var(--line)", padding: "12px 16px" }}>
           <div style={{ maxWidth: 480, margin: "0 auto" }}>
             <button
               onClick={() => setConfirmBulkTax(true)}
               disabled={selectedDatesWithData.length === 0}
               style={{
                 width: "100%", border: "none", borderRadius: 12, padding: "14px",
-                background: selectedDatesWithData.length > 0 ? "#F5A623" : "#3A3F4A",
-                color: selectedDatesWithData.length > 0 ? "#1C1F26" : "#6B7280",
+                background: selectedDatesWithData.length > 0 ? "#F5A623" : "var(--chip)",
+                color: selectedDatesWithData.length > 0 ? "#1C1F26" : "var(--text4)",
                 fontSize: 15, fontWeight: 800, cursor: selectedDatesWithData.length > 0 ? "pointer" : "not-allowed",
               }}
             >
@@ -3295,13 +3401,13 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
 
       {confirmBulkTax && (
         <Modal onClose={() => setConfirmBulkTax(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>反映しますか？</div>
-          <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 16 }}>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>反映しますか？</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16 }}>
             選んだ{selectedDatesWithData.length}件の日付のすべての仕事に、
             {bulkTaxEnabled ? `税率${bulkTaxRateStr || 0}%の消費税を適用します。` : "消費税の適用を解除します。"}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => setConfirmBulkTax(false)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={() => setConfirmBulkTax(false)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
             <button
               onClick={() => { onBulkTax(selectedDatesWithData, bulkTaxEnabled, Number(bulkTaxRateStr || 0)); setConfirmBulkTax(false); }}
               style={{ flex: 1, background: "#F5A623", border: "none", borderRadius: 10, padding: "11px", color: "#1C1F26", fontWeight: 700, fontSize: 13, cursor: "pointer" }}
@@ -3367,11 +3473,11 @@ function HistoryView({ entries, companies, sitePresets, onBack, onOpenDate }) {
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>履歴</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>履歴</div>
         </div>
 
         <ChipRow>
@@ -3380,12 +3486,12 @@ function HistoryView({ entries, companies, sitePresets, onBack, onOpenDate }) {
         </ChipRow>
 
         {allNames.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "30px 0", color: "#8A8F9C", fontSize: 13 }}>
+          <div style={{ textAlign: "center", padding: "30px 0", color: "var(--text3)", fontSize: 13 }}>
             {groupBy === "company" ? "まだ入力がありません" : "現場名が入力された記録がまだありません"}
           </div>
         ) : (
           <>
-            <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, margin: "18px 0 8px" }}>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, margin: "18px 0 8px" }}>
               {groupBy === "company" ? "会社を選ぶ" : "現場を選ぶ"}
             </div>
             <ChipRow>
@@ -3398,7 +3504,7 @@ function HistoryView({ entries, companies, sitePresets, onBack, onOpenDate }) {
 
             {selected && (
               <div style={{ marginTop: 20 }}>
-                <div style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
+                <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>
                   {selected} の記録（{(groupMap[selected] || []).length}件）
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -3406,13 +3512,13 @@ function HistoryView({ entries, companies, sitePresets, onBack, onOpenDate }) {
                     <button
                       key={i}
                       onClick={() => onOpenDate(r.date)}
-                      style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}
+                      style={{ width: "100%", textAlign: "left", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}
                     >
                       <div>
-                        <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>{formatDate(r.date)}</div>
-                        {r.sub && <div style={{ color: "#6B7280", fontSize: 11, marginTop: 2 }}>{r.sub}</div>}
+                        <div style={{ color: "var(--text)", fontSize: 13, fontWeight: 700 }}>{formatDate(r.date)}</div>
+                        {r.sub && <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 2 }}>{r.sub}</div>}
                       </div>
-                      <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800 }}>{yen(r.total)}</div>
+                      <div style={{ color: "var(--accentText)", fontSize: 14, fontWeight: 800 }}>{yen(r.total)}</div>
                     </button>
                   ))}
                 </div>
@@ -3440,7 +3546,7 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
     Object.entries(entries)
       .filter(([k]) => inPeriod(k, period))
       .sort(([a], [b]) => a.localeCompare(b))
-      .forEach(([k, jobs]) => (jobs || []).forEach((j) => out.push({ date: k, job: j })));
+      .forEach(([k, jobs]) => (jobs || []).forEach((j) => { if (jobTotal(j) > 0) out.push({ date: k, job: j }); }));
     return out;
   }, [entries, period.start, period.end]);
 
@@ -3475,24 +3581,24 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
     return <ProfileEditView profile={profile} setProfile={setProfile} onBack={() => setShowProfileEdit(false)} />;
   }
 
-  const smallLine = { color: "#6B7280", fontSize: 11 };
+  const smallLine = { color: "var(--text4)", fontSize: 11 };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <FileText size={18} color="#F5A623" />
-              <div style={{ color: "#fff", fontSize: 17, fontWeight: 800 }}>{year}年{month}月分の請求</div>
+              <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 800 }}>{year}年{month}月分の請求</div>
             </div>
-            <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 2 }}>期間：{period.label}（締め日：{profile.closingDay || "末日"}）</div>
+            <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2 }}>期間：{period.label}（締め日：{profile.closingDay || "末日"}）</div>
           </div>
         </div>
 
         {personRows.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "40px 0", color: "#5A5F6B" }}>この期間の入力はまだありません</div>
+          <div style={{ textAlign: "center", padding: "40px 0", color: "var(--text4)" }}>この期間の入力はまだありません</div>
         ) : (
           <>
             <div style={{ background: "linear-gradient(135deg,#F5A623,#E8871E)", borderRadius: 14, padding: "16px 18px", marginBottom: 12 }}>
@@ -3502,10 +3608,10 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
             </div>
 
             {/* 請求書を作る(一番よく使うので上に置く) */}
-            <div style={{ background: "#242832", border: "1px solid #F5A623", borderRadius: 14, padding: 14, marginBottom: 12 }}>
+            <div style={{ background: "var(--card)", border: "1px solid #F5A623", borderRadius: 14, padding: 14, marginBottom: 12 }}>
               {companyList.length > 1 && (
                 <>
-                  <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>どの会社の請求書を作る？</div>
+                  <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>どの会社の請求書を作る？</div>
                   <ChipRow>
                     {companyList.map((c) => (
                       <Chip key={c} active={selectedCompany === c} onClick={() => setPdfCompanyFilter(c)}>{c}</Chip>
@@ -3513,11 +3619,12 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
                     <Chip active={selectedCompany === "__all__"} onClick={() => setPdfCompanyFilter("__all__")}>全部まとめて</Chip>
                   </ChipRow>
                   {selectedCompany === "__all__" && (
-                    <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 8, lineHeight: 1.5 }}>※ 請求書は会社ごとに作るのが基本です。まとめると自分の控え用になります。</div>
+                    <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 8, lineHeight: 1.5 }}>※ 請求書は会社ごとに作るのが基本です。まとめると自分の控え用になります。</div>
                   )}
                 </>
               )}
               <button
+                data-tour="make-invoice"
                 onClick={() => setShowPdfPreview(true)}
                 style={{ marginTop: companyList.length > 1 ? 12 : 0, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 12, padding: "14px", color: "#1C1F26", fontSize: 15, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}
               >
@@ -3525,30 +3632,30 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
               </button>
               <button
                 onClick={() => setShowProfileEdit(true)}
-                style={{ marginTop: 8, width: "100%", background: "none", border: "none", padding: "6px", color: "#8A8F9C", fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, cursor: "pointer" }}
+                style={{ marginTop: 8, width: "100%", background: "none", border: "none", padding: "6px", color: "var(--text3)", fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, cursor: "pointer" }}
               >
                 <Pencil size={12} />発行者名・振込先・登録番号・締め日の設定
               </button>
             </div>
 
-            <div style={{ background: "#242832", border: "1px solid #333846", borderRadius: 12, padding: 14, marginBottom: 16 }}>
-              <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>会社ごとの請求額・入金</div>
+            <div style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 14, marginBottom: 16 }}>
+              <div style={{ color: "var(--text3)", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>会社ごとの請求額・入金</div>
               {byCompany.map(([c, sm]) => (
                 <div key={c} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", gap: 8 }}>
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ color: "#C7CBD4", fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={{ color: "var(--text2)", fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
-                      {isPaid(c) && <span style={{ color: "#8FD19E", fontSize: 10, fontWeight: 800, border: "1px solid #8FD19E", borderRadius: 5, padding: "1px 5px", flexShrink: 0 }}>入金済</span>}
+                      {isPaid(c) && <span style={{ color: "var(--green)", fontSize: 10, fontWeight: 800, border: "1px solid var(--green)", borderRadius: 5, padding: "1px 5px", flexShrink: 0 }}>入金済</span>}
                     </div>
                     {sm.taxTotal > 0 && <div style={smallLine}>うち消費税 {yen(sm.taxTotal)}</div>}
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    <span style={{ color: "#fff", fontSize: 14, fontWeight: 700 }}>{yen(sm.total)}</span>
+                    <span style={{ color: "var(--text)", fontSize: 14, fontWeight: 700 }}>{yen(sm.total)}</span>
                     <button
                       onClick={() => togglePaid(c)}
                       style={{
-                        background: isPaid(c) ? "#8FD19E" : "#333846", border: "none", borderRadius: 6,
-                        color: isPaid(c) ? "#1C1F26" : "#C7CBD4", fontSize: 11, fontWeight: 700, padding: "6px 9px", cursor: "pointer",
+                        background: isPaid(c) ? "var(--green)" : "var(--line)", border: "none", borderRadius: 6,
+                        color: isPaid(c) ? "#1C1F26" : "var(--text2)", fontSize: 11, fontWeight: 700, padding: "6px 9px", cursor: "pointer",
                       }}
                     >
                       {isPaid(c) ? "取消" : "入金済にする"}
@@ -3558,7 +3665,7 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
               ))}
             </div>
 
-            <div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>明細（{jobRows.length}件）</div>
+            <div style={{ color: "var(--text3)", fontSize: 11, fontWeight: 700, marginBottom: 8 }}>明細（{jobRows.length}件）</div>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {jobRows.map(({ date, job: j }, i) => {
                 const pt = [j, ...(j.extraPeople || [])].map(personParts).reduce((a, b) => ({ ninku: a.ninku + b.ninku, overtime: a.overtime + b.overtime, transport: a.transport + b.transport, highway: a.highway + b.highway, expense: a.expense + b.expense }));
@@ -3567,21 +3674,21 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
                   <button
                     key={i}
                     onClick={() => onOpenDate(date)}
-                    style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #333846", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, cursor: "pointer" }}
+                    style={{ width: "100%", textAlign: "left", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, cursor: "pointer" }}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>
+                      <div style={{ color: "var(--text)", fontSize: 13, fontWeight: 700 }}>
                         {dateLabelOf(date)}　{j.company || "（会社未設定）"}{j.site ? `　${j.site}` : ""}
                       </div>
-                      {people.length > 0 && <div style={{ color: "#8A8F9C", fontSize: 11 }}>{people.join("・")}{(j.extraPeople || []).length > 0 ? `（${(j.extraPeople || []).length + 1}人）` : ""}</div>}
+                      {people.length > 0 && <div style={{ color: "var(--text3)", fontSize: 11 }}>{people.join("・")}{(j.extraPeople || []).length > 0 ? `（${(j.extraPeople || []).length + 1}人）` : ""}</div>}
                       <div style={smallLine}>人工{yen(pt.ninku)}{pt.overtime > 0 ? ` ／ 残業${yen(pt.overtime)}` : ""}{pt.transport > 0 ? ` ／ 燃料費${yen(pt.transport)}` : ""}{pt.highway > 0 ? ` ／ 高速代${yen(pt.highway)}` : ""}{pt.expense > 0 ? ` ／ 諸経費${yen(pt.expense)}` : ""}</div>
                     </div>
-                    <div style={{ color: "#F5A623", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>{yen(jobTotal(j))}</div>
+                    <div style={{ color: "var(--accentText)", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>{yen(jobTotal(j))}</div>
                   </button>
                 );
               })}
             </div>
-            <div style={{ color: "#5A5F6B", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
+            <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
               ※ 明細の金額は消費税込みの目安です。請求書では、インボイス制度のルールに合わせて会社ごとに消費税をまとめて計算します（1円未満切り捨て）。
             </div>
           </>
@@ -3596,7 +3703,7 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
 // ------------------- 設定画面 -------------------
 // ------------------- 関係先ノート（会社枠・個人枠） -------------------
 const newRelId = () => String(Date.now() + Math.random());
-const relCardStyle = { background: "#242832", border: "1px solid #333846", borderRadius: 14, padding: 13, marginBottom: 10 };
+const relCardStyle = { background: "var(--card)", border: "1px solid var(--line)", borderRadius: 14, padding: 13, marginBottom: 10 };
 const relSmallBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" };
 
 function RelNumPresets({ values, onRemove, input, setInput, onAdd, placeholder }) {
@@ -3604,9 +3711,9 @@ function RelNumPresets({ values, onRemove, input, setInput, onAdd, placeholder }
     <div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
         {values.map((v) => (
-          <div key={v} style={{ display: "flex", alignItems: "center", gap: 2, background: "#1C1F26", border: "1px solid #333846", borderRadius: 12, padding: "6px 4px 6px 11px", color: "#C7CBD4", fontSize: 12, fontWeight: 700 }}>
+          <div key={v} style={{ display: "flex", alignItems: "center", gap: 2, background: "var(--bg)", border: "1px solid var(--line)", borderRadius: 12, padding: "6px 4px 6px 11px", color: "var(--text2)", fontSize: 12, fontWeight: 700 }}>
             {yen(v)}
-            <button onClick={() => onRemove(v)} style={relSmallBtn}><X size={13} color="#8A8F9C" /></button>
+            <button onClick={() => onRemove(v)} style={relSmallBtn}><X size={13} color="var(--text3)" /></button>
           </div>
         ))}
       </div>
@@ -3645,11 +3752,11 @@ function RelCompanyDetail({ company, onChange, onDelete, onBack }) {
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>{company.name || "会社"}</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>{company.name || "会社"}</div>
         </div>
 
         <Section label="会社名">
@@ -3671,18 +3778,18 @@ function RelCompanyDetail({ company, onChange, onDelete, onBack }) {
             <div key={p.id} style={relCardStyle}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                 <div>
-                  <div style={{ color: "#fff", fontSize: 15, fontWeight: 800 }}>
+                  <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 800 }}>
                     {p.name || "（名前なし）"}
-                    {p.role ? <span style={{ color: "#8A8F9C", fontSize: 12, fontWeight: 500 }}>　{p.role}</span> : null}
+                    {p.role ? <span style={{ color: "var(--text3)", fontSize: 12, fontWeight: 500 }}>　{p.role}</span> : null}
                   </div>
                   {p.phone && (
-                    <a href={`tel:${p.phone.replace(/[^0-9+]/g, "")}`} style={{ color: "#5AC878", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
+                    <a href={`tel:${p.phone.replace(/[^0-9+]/g, "")}`} style={{ color: "var(--green)", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
                       📞 {p.phone}
                     </a>
                   )}
                 </div>
                 <button onClick={() => onChange({ people: people.filter((x) => x.id !== p.id) })} style={relSmallBtn}>
-                  <Trash2 size={15} color="#8A8F9C" />
+                  <Trash2 size={15} color="var(--text3)" />
                 </button>
               </div>
             </div>
@@ -3733,13 +3840,13 @@ function RelCompanyDetail({ company, onChange, onDelete, onBack }) {
 
         <div style={{ marginTop: 24 }}>
           {!confirmDelete ? (
-            <button onClick={() => setConfirmDelete(true)} style={{ ...modalBtnStyle, background: "none", border: "1px solid #E85D5D", color: "#E85D5D" }}>
+            <button onClick={() => setConfirmDelete(true)} style={{ ...modalBtnStyle, background: "none", border: "1px solid var(--red)", color: "var(--red)" }}>
               この会社を削除
             </button>
           ) : (
             <div style={{ display: "flex", gap: 8 }}>
-              <button onClick={() => setConfirmDelete(false)} style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "11px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>やめる</button>
-              <button onClick={onDelete} style={{ flex: 1, background: "#E85D5D", border: "none", borderRadius: 10, padding: "11px", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>本当に削除</button>
+              <button onClick={() => setConfirmDelete(false)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>やめる</button>
+              <button onClick={onDelete} style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>本当に削除</button>
             </div>
           )}
         </div>
@@ -3753,13 +3860,13 @@ function RelPersonRow({ person, onChange, onDelete }) {
   if (!editing) {
     return (
       <div style={{ ...relCardStyle, cursor: "pointer" }} onClick={() => setEditing(true)}>
-        <div style={{ color: "#fff", fontSize: 15, fontWeight: 800 }}>{person.name || "（名前なし）"}</div>
+        <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 800 }}>{person.name || "（名前なし）"}</div>
         {person.phone && (
-          <a href={`tel:${person.phone.replace(/[^0-9+]/g, "")}`} onClick={(e) => e.stopPropagation()} style={{ display: "inline-block", marginTop: 4, color: "#5AC878", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
+          <a href={`tel:${person.phone.replace(/[^0-9+]/g, "")}`} onClick={(e) => e.stopPropagation()} style={{ display: "inline-block", marginTop: 4, color: "var(--green)", fontSize: 14, fontWeight: 700, textDecoration: "none" }}>
             📞 {person.phone}
           </a>
         )}
-        {person.memo && <div style={{ color: "#8A8F9C", fontSize: 12, marginTop: 6, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{person.memo}</div>}
+        {person.memo && <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 6, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{person.memo}</div>}
       </div>
     );
   }
@@ -3778,7 +3885,7 @@ function RelPersonRow({ person, onChange, onDelete }) {
       />
       <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
         <button onClick={() => setEditing(false)} style={{ ...modalBtnStyle, marginTop: 0 }}>完了</button>
-        <button onClick={onDelete} style={{ ...modalBtnStyle, marginTop: 0, background: "none", border: "1px solid #E85D5D", color: "#E85D5D" }}>削除</button>
+        <button onClick={onDelete} style={{ ...modalBtnStyle, marginTop: 0, background: "none", border: "1px solid var(--red)", color: "var(--red)" }}>削除</button>
       </div>
     </div>
   );
@@ -3824,18 +3931,18 @@ function RelationsView({ relations, setRelations, onBack }) {
   const isEmpty = tab === "company" ? companies.length === 0 : persons.length === 0;
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>関係先ノート</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>関係先ノート</div>
         </div>
 
         <ChipRow>
           <Chip active={tab === "company"} onClick={() => setTab("company")}>会社枠（{companies.length}）</Chip>
           <Chip active={tab === "person"} onClick={() => setTab("person")}>個人枠（{persons.length}）</Chip>
         </ChipRow>
-        <div style={{ color: "#8A8F9C", fontSize: 11, margin: "10px 0 14px", lineHeight: 1.6 }}>
+        <div style={{ color: "var(--text3)", fontSize: 11, margin: "10px 0 14px", lineHeight: 1.6 }}>
           {tab === "company"
             ? "会社ごとに、担当者・何をしている会社か・人工などをまとめます。"
             : "会社に属さない知り合いなどを登録します。会社枠の担当者とは自動では連動しません。"}
@@ -3843,9 +3950,9 @@ function RelationsView({ relations, setRelations, onBack }) {
 
         {tab === "company" && companies.map((c) => (
           <div key={c.id} onClick={() => setOpenId(c.id)} style={{ ...relCardStyle, cursor: "pointer" }}>
-            <div style={{ color: "#fff", fontSize: 16, fontWeight: 800 }}>{c.name || "（名前なし）"}</div>
-            {c.what && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>{c.what}</div>}
-            <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 8 }}>
+            <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 800 }}>{c.name || "（名前なし）"}</div>
+            {c.what && <div style={{ color: "var(--text2)", fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>{c.what}</div>}
+            <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 8 }}>
               担当 {(c.people || []).length}人{(c.ninkuPresets || []).length > 0 ? `　人工 ${yen(c.ninkuPresets[0])}〜` : ""}
             </div>
           </div>
@@ -3860,11 +3967,11 @@ function RelationsView({ relations, setRelations, onBack }) {
           />
         ))}
 
-        {isEmpty && <div style={{ color: "#8A8F9C", fontSize: 13, textAlign: "center", padding: "24px 0" }}>まだ登録がありません</div>}
+        {isEmpty && <div style={{ color: "var(--text3)", fontSize: 13, textAlign: "center", padding: "24px 0" }}>まだ登録がありません</div>}
 
         <button
           onClick={() => setShowAdd(true)}
-          style={{ width: "100%", marginTop: 6, padding: "14px", borderRadius: 14, border: "1px dashed #F5A623", background: "#242832", color: "#F5A623", fontWeight: 800, fontSize: 14, cursor: "pointer" }}
+          style={{ width: "100%", marginTop: 6, padding: "14px", borderRadius: 14, border: "1px dashed #F5A623", background: "var(--card)", color: "var(--accentText)", fontWeight: 800, fontSize: 14, cursor: "pointer" }}
         >
           ＋ {tab === "company" ? "会社を追加" : "個人を追加"}
         </button>
@@ -3872,7 +3979,7 @@ function RelationsView({ relations, setRelations, onBack }) {
 
       {showAdd && (
         <Modal onClose={() => setShowAdd(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>{tab === "company" ? "会社を追加" : "個人を追加"}</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>{tab === "company" ? "会社を追加" : "個人を追加"}</div>
           <ManualInput placeholder={tab === "company" ? "会社名" : "名前"} value={addName} onChange={setAddName} />
           <div style={{ marginTop: 8 }}>
             <ManualInput placeholder={tab === "company" ? "何をしている会社？（任意）" : "電話番号（任意）"} value={addSub} onChange={setAddSub} />
@@ -3884,7 +3991,39 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId }) {
+  const [themePref, setThemePref] = useState(readThemePref());
+  const changeTheme = (v) => { setThemePref(v); try { localStorage.setItem(THEME_KEY, v); } catch (e) { /* 無視 */ } applyTheme(v); };
+  const [lockMsg, setLockMsg] = useState("");
+  const [lockBusy, setLockBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const feedUrl = lockScreen && lockScreen.token ? `${CALENDAR_FEED_BASE}?token=${lockScreen.token}` : "";
+  const webcalUrl = feedUrl.replace(/^https:/, "webcal:");
+  const turnLockOn = async () => {
+    if (!userId) return;
+    setLockBusy(true);
+    setLockMsg("");
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const { error } = await supabase.from("calendar_feeds").upsert({ user_id: userId, token });
+    setLockBusy(false);
+    if (error) {
+      setLockMsg(navigator.onLine ? "まだ準備ができていません（Supabaseの設定が必要です）。" : "電波のある所でオンにしてください。");
+      return;
+    }
+    setLockScreen((prev) => ({ ...prev, enabled: true, token }));
+  };
+  const turnLockOff = async () => {
+    setLockBusy(true);
+    if (userId) await supabase.from("calendar_feeds").delete().eq("user_id", userId);
+    setLockBusy(false);
+    setLockScreen((prev) => ({ ...prev, enabled: false, token: null }));
+    setLockMsg("オフにしました。iPhoneの「設定 → アプリ → カレンダー → カレンダーアカウント」から、照会カレンダー「現場帳」を削除すると、カレンダーからも消えます。");
+  };
+  const copyFeed = async () => {
+    try { await navigator.clipboard.writeText(feedUrl); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch (e) { /* 無視 */ }
+  };
   const [rateStr, setRateStr] = useState(String(alwaysTaxRate || 10));
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [showLegal, setShowLegal] = useState(false);
@@ -3920,22 +4059,22 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
   };
   if (showLegal) return <LegalView onBack={() => setShowLegal(false)} />;
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>設定</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>設定</div>
         </div>
 
         <Section label="担当者を関係先ノートに追加する確認">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10 }}>
             仕事入力で新しい担当者名を入れた時に、関係先ノートへの追加を聞くかどうか。
           </div>
           <Chip active={askAddRelations} onClick={() => setAskAddRelations((v) => !v)}>確認を出す{askAddRelations ? "✓" : ""}</Chip>
         </Section>
 
         <Section label="いつも消費税をかける">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10 }}>
             ONにすると、新しく入力する仕事すべてに、毎回ボタンを押さなくても自動で消費税がかかるようになります（どの項目にかけるかは下で選べます）。すでに入力済みの仕事には影響しません。
           </div>
           <Chip active={alwaysTaxEnabled} onClick={() => setAlwaysTaxEnabled((v) => !v)}>常に消費税をかける{alwaysTaxEnabled ? "✓" : ""}</Chip>
@@ -3950,13 +4089,80 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
                 }}
                 style={{ ...inputStyle, width: 70, boxSizing: "border-box" }}
               />
-              <span style={{ color: "#8A8F9C", fontSize: 12 }}>%</span>
+              <span style={{ color: "var(--text3)", fontSize: 12 }}>%</span>
+            </div>
+          )}
+        </Section>
+
+        <Section label="画面の色">
+          <ChipRow>
+            {[["dark", "ダーク（黒）"], ["light", "ライト（白）"], ["auto", "iPhoneに合わせる"]].map(([v, l]) => (
+              <Chip key={v} active={themePref === v} onClick={() => changeTheme(v)}>{l}</Chip>
+            ))}
+          </ChipRow>
+          <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 8 }}>「iPhoneに合わせる」は、iPhoneのダークモード設定に合わせて自動で切り替わります。</div>
+        </Section>
+
+        <Section label="予定をiPhoneのカレンダーに自動で追加（ロック画面に表示）">
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            オンにすると、現場帳に入れた予定がいつも自動でiPhoneの「カレンダー」に入ります（1日ずつ入れる必要はありません）。現場名・住所・時間がカレンダーに入り、ロック画面のカレンダーウィジェットや通知に出るようになります。予定を変えると、カレンダーにも自動で反映されます（反映まで少し時間がかかります）。
+          </div>
+          <ChipRow>
+            <Chip active={!!lockScreen.enabled} onClick={() => !lockBusy && !lockScreen.enabled && turnLockOn()}>オン</Chip>
+            <Chip active={!lockScreen.enabled} onClick={() => !lockBusy && lockScreen.enabled && turnLockOff()}>オフ</Chip>
+          </ChipRow>
+          {lockBusy && <div style={{ color: "var(--text3)", fontSize: 12, marginTop: 8 }}>設定中…</div>}
+          {lockMsg && <div style={{ color: "var(--warn)", fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{lockMsg}</div>}
+          {lockScreen.enabled && lockScreen.token && (
+            <div style={{ marginTop: 12 }}>
+              <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>通知（ロック画面に出ます）</div>
+              <ChipRow>
+                {[["0", "なし"], ["30", "30分前"], ["60", "1時間前"], ["120", "2時間前"], ["eve", "前日の夜8時"]].map(([v, l]) => (
+                  <Chip key={v} active={lockScreen.alarm === v} onClick={() => setLockScreen((prev) => ({ ...prev, alarm: v }))}>{l}</Chip>
+                ))}
+              </ChipRow>
+              <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 6 }}>時間を入れていない日は、その日の朝6時に通知します。</div>
+              <a
+                href={webcalUrl}
+                style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, marginTop: 14, background: "#F5A623", borderRadius: 12, padding: "13px", color: "#1C1F26", fontSize: 14, fontWeight: 800, textDecoration: "none" }}
+              >
+                <CalendarPlus size={17} /> iPhoneのカレンダーに登録する（最初の1回だけ）
+              </a>
+              <div style={{ background: "var(--bg)", borderRadius: 10, padding: 12, marginTop: 10, color: "var(--text2)", fontSize: 12, lineHeight: 1.8 }}>
+                <div style={{ fontWeight: 800, marginBottom: 4 }}>やり方</div>
+                ① 上のボタンを押す<br />
+                ② 「照会」→「追加」を押す（名前は「現場帳」のままでOK）<br />
+                ③ ロック画面を長押し →「カスタマイズ」→ ロック画面 → ウィジェットに「カレンダー」を追加<br />
+                <span style={{ color: "var(--text3)" }}>※ 反映が遅い時は、iPhoneの「設定 → アプリ → カレンダー → カレンダーアカウント → 照会カレンダー」で更新の間隔を確認してください。</span>
+              </div>
+              <button onClick={copyFeed} style={{ marginTop: 8, background: "none", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 12px", color: "var(--text2)", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+                {copied ? "コピーしました" : "うまくいかない時：登録用のURLをコピー"}
+              </button>
+              <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 6, lineHeight: 1.6 }}>
+                コピーしたURLは「設定 → アプリ → カレンダー → カレンダーアカウント → アカウントを追加 → その他 → 照会するカレンダーを追加」に貼り付けても登録できます。このURLは他の人に教えないでください。
+              </div>
+            </div>
+          )}
+        </Section>
+
+        <Section label="終了時刻から残業を自動で入れる">
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            オンにすると、仕事の「時間」で終了時刻を入れた時に、定時を過ぎた分を残業時間に自動で入れます（あとから手で直せます）。
+          </div>
+          <ChipRow>
+            <Chip active={!!autoOvertime.enabled} onClick={() => setAutoOvertime((prev) => ({ ...prev, enabled: true }))}>オン</Chip>
+            <Chip active={!autoOvertime.enabled} onClick={() => setAutoOvertime((prev) => ({ ...prev, enabled: false }))}>オフ</Chip>
+          </ChipRow>
+          {autoOvertime.enabled && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
+              <span style={{ color: "var(--text2)", fontSize: 13 }}>定時</span>
+              <input type="time" value={autoOvertime.endOfDay} onChange={(e) => setAutoOvertime((prev) => ({ ...prev, endOfDay: e.target.value || "17:00" }))} style={{ ...inputStyle, width: 130, boxSizing: "border-box", fontSize: 16 }} />
             </div>
           )}
         </Section>
 
         <Section label="消費税をかける項目">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
             「消費税をかける」をONにした仕事で、どの項目に消費税をかけるかを選びます。高速代や電車代などを領収書の金額どおりに「立替」として請求する時は、消費税をのせないのが一般的です（初期設定は燃料費・高速代が対象外）。距離×単価で計算した燃料費を料金として請求する時など、取引先と決めた方法に合わせてください。
           </div>
           <ChipRow>
@@ -3964,13 +4170,13 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
               <Chip key={k} active={!!taxCats[k]} onClick={() => setTaxCats((prev) => ({ ...prev, [k]: !prev[k] }))}>{TAX_CAT_LABELS[k]}{taxCats[k] ? "✓" : ""}</Chip>
             ))}
           </ChipRow>
-          <div style={{ color: "#6B7280", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
+          <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 10, lineHeight: 1.6 }}>
             請求書の消費税は、インボイス制度のルールどおり、1枚の請求書ごとに税率ごとにまとめて計算し、1円未満は切り捨てます。
           </div>
         </Section>
 
         <Section label="請求書（PDF）の向き">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10 }}>
             縦表示は今まで通り、日付が縦に並ぶ形です。横表示にすると、日付が横に並び、人工・残業代・諸経費などが縦に並ぶ形になります。1度選んだ後、自動で元に戻ることはありません。
           </div>
           <ChipRow>
@@ -3980,8 +4186,8 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
         </Section>
 
         <Section label="データのバックアップ">
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
-            クラウド状態：<span style={{ color: syncState === "ok" ? "#5AC878" : "#C7CBD4" }}>{syncLabel}</span><br />
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            クラウド状態：<span style={{ color: syncState === "ok" ? "var(--green)" : "var(--text2)" }}>{syncLabel}</span><br />
             念のため、データをファイルに書き出して保管することもできます。復元すると今のデータはバックアップの内容に置き換わります。
           </div>
           <ChipRow>
@@ -3989,10 +4195,10 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             <Chip active={false} onClick={() => fileRef.current && fileRef.current.click()}>ファイルから復元</Chip>
           </ChipRow>
           <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickFile} style={{ display: "none" }} />
-          {restoreMsg && <div style={{ color: "#FF6B6B", fontSize: 12, marginTop: 8 }}>{restoreMsg}</div>}
+          {restoreMsg && <div style={{ color: "var(--red)", fontSize: 12, marginTop: 8 }}>{restoreMsg}</div>}
           {pendingRestore && (
-            <div style={{ marginTop: 10, background: "#242832", border: "1px solid #F5A623", borderRadius: 10, padding: 12 }}>
-              <div style={{ color: "#fff", fontSize: 13, fontWeight: 700, marginBottom: 8 }}>今のデータを、このファイルの内容に置き換えますか？</div>
+            <div style={{ marginTop: 10, background: "var(--card)", border: "1px solid #F5A623", borderRadius: 10, padding: 12 }}>
+              <div style={{ color: "var(--text)", fontSize: 13, fontWeight: 700, marginBottom: 8 }}>今のデータを、このファイルの内容に置き換えますか？</div>
               <ChipRow>
                 <Chip active onClick={() => { try { onImport(pendingRestore); setRestoreMsg("復元しました。"); } catch (e) { setRestoreMsg("復元に失敗しました：" + e.message); } setPendingRestore(null); }}>置き換える</Chip>
                 <Chip active={false} onClick={() => setPendingRestore(null)}>やめる</Chip>
@@ -4003,9 +4209,9 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
 
         {onLogout && (
           <Section label="パスワードの変更">
-            <div style={{ color: "#8A8F9C", fontSize: 11, marginBottom: 10 }}>登録のメールアドレスに、変更用のリンクを送ります。</div>
+            <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10 }}>登録のメールアドレスに、変更用のリンクを送ります。</div>
             <Chip active={false} onClick={sendPwMail}>変更用メールを送る</Chip>
-            {pwMsg && <div style={{ color: "#C7CBD4", fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{pwMsg}</div>}
+            {pwMsg && <div style={{ color: "var(--text2)", fontSize: 12, marginTop: 8, lineHeight: 1.6 }}>{pwMsg}</div>}
           </Section>
         )}
 
@@ -4016,7 +4222,7 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
         <Section label="規約・使い方">
           <button
             onClick={() => setShowLegal(true)}
-            style={{ width: "100%", textAlign: "left", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#C7CBD4", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+            style={{ width: "100%", textAlign: "left", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", color: "var(--text2)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
           >
             使い方・利用規約・プライバシー・特商法表記
           </button>
@@ -4027,7 +4233,7 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             {onBackToAdmin && (
               <button
                 onClick={onBackToAdmin}
-                style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#F5A623", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 10 }}
+                style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", color: "var(--accentText)", fontSize: 14, fontWeight: 700, cursor: "pointer", marginBottom: 10 }}
               >
                 <ChevronLeft size={16} />
                 管理画面に戻る
@@ -4035,7 +4241,7 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             )}
             <button
               onClick={() => setConfirmLogout(true)}
-              style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "#242832", border: "1px solid #3A3F4C", borderRadius: 12, padding: "12px 14px", color: "#FF6B6B", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+              style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: "12px 14px", color: "var(--red)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
             >
               <LogOut size={16} />
               ログアウトする
@@ -4046,10 +4252,10 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
 
       {confirmLogout && (
         <Modal onClose={() => setConfirmLogout(false)}>
-          <div style={{ color: "#fff", fontSize: 15, fontWeight: 700, marginBottom: 14 }}>ログアウトしますか？</div>
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 14 }}>ログアウトしますか？</div>
           <div style={{ display: "flex", gap: 10 }}>
-            <button onClick={() => setConfirmLogout(false)} style={{ flex: 1, background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 0", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>キャンセル</button>
-            <button onClick={onLogout} style={{ flex: 1, background: "#FF6B6B", border: "none", borderRadius: 10, padding: "12px 0", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログアウト</button>
+            <button onClick={() => setConfirmLogout(false)} style={{ flex: 1, background: "var(--card2)", border: "none", borderRadius: 10, padding: "12px 0", color: "var(--text)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>キャンセル</button>
+            <button onClick={onLogout} style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "12px 0", color: "var(--text)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログアウト</button>
           </div>
         </Modal>
       )}
@@ -4074,13 +4280,13 @@ function ProfileEditView({ profile, setProfile, onBack }) {
   };
 
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>請求書の設定</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>請求書の設定</div>
         </div>
-        <p style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 20, lineHeight: 1.6 }}>
+        <p style={{ color: "var(--text3)", fontSize: 12, marginBottom: 20, lineHeight: 1.6 }}>
           ここで登録しておくと、請求書のプレビューを開いた時に自動で入力された状態になります。プレビュー画面でも個別に修正できます。
         </p>
 
@@ -4090,11 +4296,11 @@ function ProfileEditView({ profile, setProfile, onBack }) {
 
         <Section label="登録番号（インボイス）">
           <ManualInput placeholder="例: T1234567890123" value={invoiceNumber} onChange={setInvoiceNumber} />
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6, lineHeight: 1.6 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 6, lineHeight: 1.6 }}>
             インボイス（適格請求書発行事業者）の登録をしている人は、T＋13桁の番号を入れてください。入れると請求書に「登録番号」として載ります。登録していない人は空のままで大丈夫です。
           </div>
           {invoiceNumber.trim() && !/^T\d{13}$/.test(invoiceNumber.trim().replace(/[\s-]/g, "")) && (
-            <div style={{ color: "#F5C26B", fontSize: 11, marginTop: 6 }}>※ 「T」と数字13桁の形になっているか確認してください</div>
+            <div style={{ color: "var(--warn)", fontSize: 11, marginTop: 6 }}>※ 「T」と数字13桁の形になっているか確認してください</div>
           )}
         </Section>
 
@@ -4109,7 +4315,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
             value={isCustom ? closingDay : ""}
             onChange={setClosingDay}
           />
-          <div style={{ color: "#8A8F9C", fontSize: 11, marginTop: 6 }}>
+          <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 6 }}>
             20日締めなら「前月21日〜当月20日」の分が、その月の請求になります。カレンダーの合計と請求書の期間も、この締め日に合わせて変わります。
           </div>
         </Section>
@@ -4129,7 +4335,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
         >
           <Check size={18} />保存する
         </button>
-        {saved && <div style={{ marginTop: 10, color: "#8FD19E", fontSize: 12, textAlign: "center" }}>✓ 保存しました</div>}
+        {saved && <div style={{ marginTop: 10, color: "var(--green)", fontSize: 12, textAlign: "center" }}>✓ 保存しました</div>}
       </div>
     </div>
   );
@@ -4358,11 +4564,12 @@ function PdfPreview({ year, month, period, rows, companyLabel, profile, pdfLayou
   return (
     <div style={{ minHeight: "100vh", background: "#3A3D45", overflowX: "auto" }}>
       {/* 操作バー(印刷時は隠す) */}
-      <div className="no-print" style={{ position: "sticky", top: 0, background: "#1C1F26", padding: "14px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", zIndex: 10 }}>
-        <button onClick={onBack} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, color: "#F5A623", fontSize: 13, fontWeight: 700 }}>
+      <div className="no-print" style={{ position: "sticky", top: 0, background: "var(--bg)", padding: "14px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", zIndex: 10 }}>
+        <button onClick={onBack} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, color: "var(--accentText)", fontSize: 13, fontWeight: 700 }}>
           <ChevronLeft size={20} /> 戻って修正する
         </button>
         <button
+          data-tour="pdf-create"
           onClick={handleGeneratePdf}
           disabled={pdfGenerating}
           style={{ background: pdfGenerating ? "#8A7248" : "#F5A623", border: "none", borderRadius: 10, padding: "9px 16px", color: "#1C1F26", fontSize: 13, fontWeight: 800, cursor: pdfGenerating ? "default" : "pointer", display: "flex", alignItems: "center", gap: 6 }}
@@ -4374,11 +4581,11 @@ function PdfPreview({ year, month, period, rows, companyLabel, profile, pdfLayou
       {pdfError && (
         <p className="no-print" style={{ color: "#FF9B9B", fontSize: 12, textAlign: "center", padding: "8px 16px 0" }}>{pdfError}</p>
       )}
-      <p className="no-print" style={{ color: "#C7CBD4", fontSize: 11, textAlign: "center", padding: "8px 16px 0", lineHeight: 1.6 }}>
+      <p className="no-print" style={{ color: "var(--text2)", fontSize: 11, textAlign: "center", padding: "8px 16px 0", lineHeight: 1.6 }}>
         下の白い紙面が実際の印刷イメージです。文字はタップして直接修正できます。<br />明細の表は横にスクロールして見られます。
       </p>
       {summary.taxTotal > 0 && !invoiceNumber.trim() && (
-        <p className="no-print" style={{ color: "#F5C26B", fontSize: 11, textAlign: "center", padding: "6px 16px 0", lineHeight: 1.6 }}>
+        <p className="no-print" style={{ color: "var(--warn)", fontSize: 11, textAlign: "center", padding: "6px 16px 0", lineHeight: 1.6 }}>
           ※ 登録番号が空です。インボイス（適格請求書）として出す場合は、T＋13桁の登録番号を入れてください。
         </p>
       )}
@@ -4543,30 +4750,30 @@ function PdfPreview({ year, month, period, rows, companyLabel, profile, pdfLayou
       `}</style>
 
       {pdfPreviewUrl && (
-        <div style={{ position: "fixed", inset: 0, background: "#1C1F26", zIndex: 100, display: "flex", flexDirection: "column" }}>
-          <div style={{ padding: "12px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid #333846" }}>
-            <button onClick={closePdfPreview} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, color: "#C7CBD4", fontSize: 13, fontWeight: 700 }}>
+        <div style={{ position: "fixed", inset: 0, background: "var(--bg)", zIndex: 100, display: "flex", flexDirection: "column" }}>
+          <div style={{ padding: "12px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid var(--line)" }}>
+            <button onClick={closePdfPreview} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, color: "var(--text2)", fontSize: 13, fontWeight: 700 }}>
               <ChevronLeft size={20} /> 戻る
             </button>
-            <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>作成したPDFを確認</div>
+            <div style={{ color: "var(--text)", fontSize: 13, fontWeight: 700 }}>作成したPDFを確認</div>
             <div style={{ width: 60 }} />
           </div>
           <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "0 20px", gap: 16 }}>
             <FileText size={48} color="#F5A623" />
-            <div style={{ color: "#C7CBD4", fontSize: 13, textAlign: "center", lineHeight: 1.6 }}>
+            <div style={{ color: "var(--text2)", fontSize: 13, textAlign: "center", lineHeight: 1.6 }}>
               PDFが作成できました。下のボタンで開くと、ページをめくって中身を確認できます。
             </div>
             <button
               onClick={() => window.open(pdfPreviewUrl, "_blank")}
-              style={{ background: "#242832", border: "1px solid #F5A623", borderRadius: 10, padding: "12px 20px", color: "#F5A623", fontWeight: 700, fontSize: 14, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}
+              style={{ background: "var(--card)", border: "1px solid #F5A623", borderRadius: 10, padding: "12px 20px", color: "var(--accentText)", fontWeight: 700, fontSize: 14, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}
             >
               <FileText size={16} /> PDFを開いて確認する
             </button>
           </div>
-          <div style={{ padding: "12px 16px", borderTop: "1px solid #333846", display: "flex", gap: 10 }}>
+          <div style={{ padding: "12px 16px", borderTop: "1px solid var(--line)", display: "flex", gap: 10 }}>
             <button
               onClick={closePdfPreview}
-              style={{ flex: 1, background: "#242832", border: "1px solid #444A58", borderRadius: 10, padding: "12px", color: "#C7CBD4", fontWeight: 700, fontSize: 14, cursor: "pointer" }}
+              style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "12px", color: "var(--text2)", fontWeight: 700, fontSize: 14, cursor: "pointer" }}
             >
               修正しなおす
             </button>
@@ -4586,20 +4793,20 @@ function PdfPreview({ year, month, period, rows, companyLabel, profile, pdfLayou
 }
 
 // collapsible を付けた枠は、右上の矢印ボタンで中身を隠せる（使わない日の枠を小さくするため）
-function Section({ label, children, collapsible = false }) {
+function Section({ label, children, collapsible = false, tour }) {
   const [open, setOpen] = useState(true);
   const show = !collapsible || open;
   return (
-    <div style={{ marginTop: 14, background: "#20242E", border: "1px solid #333846", borderRadius: 14, padding: 14 }}>
+    <div data-tour={tour} style={{ marginTop: 14, background: "var(--card2)", border: "1px solid var(--line)", borderRadius: 14, padding: 14 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: show ? 10 : 0 }}>
-        <div style={{ color: "#C7CBD4", fontSize: 13, fontWeight: 800 }}>{label}</div>
+        <div style={{ color: "var(--text2)", fontSize: 13, fontWeight: 800 }}>{label}</div>
         {collapsible && (
           <button
             onClick={() => setOpen((v) => !v)}
             aria-label={open ? "この枠を閉じる" : "この枠を開く"}
             style={{ background: "none", border: "none", cursor: "pointer", padding: 4, display: "flex", alignItems: "center" }}
           >
-            {open ? <ChevronUp size={18} color="#8A8F9C" /> : <ChevronDown size={18} color="#F5A623" />}
+            {open ? <ChevronUp size={18} color="var(--text3)" /> : <ChevronDown size={18} color="#F5A623" />}
           </button>
         )}
       </div>
@@ -4612,9 +4819,9 @@ function Chip({ children, active, onClick, isAdd }) {
   return (
     <button onClick={onClick} style={{
       padding: isAdd ? "8px 10px" : "8px 14px", borderRadius: 20,
-      border: active ? "1.5px solid #F5A623" : "1px solid #333846",
-      background: active ? "rgba(245,166,35,0.15)" : "#242832",
-      color: active ? "#F5A623" : "#C7CBD4", fontSize: 13, fontWeight: active ? 700 : 500,
+      border: active ? "1.5px solid #F5A623" : "1px solid var(--line)",
+      background: active ? "rgba(245,166,35,0.15)" : "var(--card)",
+      color: active ? "var(--accentText)" : "var(--text2)", fontSize: 13, fontWeight: active ? 700 : 500,
       cursor: "pointer", display: "flex", alignItems: "center",
     }}>{children}</button>
   );
@@ -4622,7 +4829,7 @@ function Chip({ children, active, onClick, isAdd }) {
 function ManualInput({ placeholder, value, onChange, numeric }) {
   return (
     <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6 }}>
-      <Pencil size={13} color="#8A8F9C" />
+      <Pencil size={13} color="var(--text3)" />
       <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} inputMode={numeric ? "numeric" : "text"} style={{ ...inputStyle, flex: 1, minWidth: 0 }} />
     </div>
   );
@@ -4630,7 +4837,7 @@ function ManualInput({ placeholder, value, onChange, numeric }) {
 function LabeledField({ label, children }) {
   return (
     <div style={{ flex: 1, minWidth: 0 }}>
-      <div style={{ color: "#A9AFBC", fontSize: 11, fontWeight: 700, marginBottom: 5 }}>{label}</div>
+      <div style={{ color: "var(--text3)", fontSize: 11, fontWeight: 700, marginBottom: 5 }}>{label}</div>
       {children}
     </div>
   );
@@ -4639,11 +4846,11 @@ function PresetPrompt({ label, onYes }) {
   const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
   return (
-    <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", background: "#2A2E38", border: "1px dashed #444A58", borderRadius: 10, padding: "8px 10px" }}>
-      <span style={{ color: "#C7CBD4", fontSize: 12 }}>{label}</span>
+    <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--card2)", border: "1px dashed var(--line)", borderRadius: 10, padding: "8px 10px" }}>
+      <span style={{ color: "var(--text2)", fontSize: 12 }}>{label}</span>
       <div style={{ display: "flex", gap: 6 }}>
         <button onClick={() => { onYes(); setDismissed(true); }} style={{ background: "#F5A623", border: "none", borderRadius: 6, padding: "4px 10px", fontSize: 11, fontWeight: 700, color: "#1C1F26", cursor: "pointer" }}>追加</button>
-        <button onClick={() => setDismissed(true)} style={{ background: "transparent", border: "1px solid #444A58", borderRadius: 6, padding: "4px 10px", fontSize: 11, color: "#8A8F9C", cursor: "pointer" }}>いいえ</button>
+        <button onClick={() => setDismissed(true)} style={{ background: "transparent", border: "1px solid var(--line)", borderRadius: 6, padding: "4px 10px", fontSize: 11, color: "var(--text3)", cursor: "pointer" }}>いいえ</button>
       </div>
     </div>
   );
@@ -4670,17 +4877,17 @@ function AutoGrowInput({ value, onChange, style }) {
 function Modal({ children, onClose }) {
   return (
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 50 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 480, background: "#242832", borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: "20px 18px 28px", position: "relative" }}>
-        <button onClick={onClose} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}><X size={18} color="#8A8F9C" /></button>
+      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 480, background: "var(--card)", borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: "20px 18px 28px", position: "relative" }}>
+        <button onClick={onClose} style={{ position: "absolute", top: 14, right: 14, background: "none", border: "none", cursor: "pointer" }}><X size={18} color="var(--text3)" /></button>
         {children}
       </div>
     </div>
   );
 }
 
-const inputStyle = { background: "#1C1F26", border: "1px solid #333846", borderRadius: 8, padding: "9px 10px", color: "#fff", fontSize: 16, outline: "none" };
+const inputStyle = { background: "var(--bg)", border: "1px solid var(--line)", borderRadius: 8, padding: "9px 10px", color: "var(--text)", fontSize: 16, outline: "none" };
 const relTextareaStyle = { ...inputStyle, width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" };
-const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "#8A8F9C", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
+const moreToggleBtnStyle = { marginTop: 8, background: "none", border: "none", color: "var(--text3)", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 0", display: "flex", alignItems: "center", gap: 4 };
 
 // プリセットは「新しい順に直近5件」だけ表示し、残りは「他N件を表示」で開閉できるようにする
 const PRESET_RECENT_LIMIT = 3;
@@ -4767,11 +4974,11 @@ function LegalView({ onBack, startTab }) {
   const [tab, setTab] = useState(startTab || "guide");
   const doc = LEGAL_DOCS[tab];
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "#fff", fontSize: 18, fontWeight: 800 }}>使い方・規約</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>使い方・規約</div>
         </div>
         <ChipRow>
           {Object.entries(LEGAL_DOCS).map(([k, d]) => (
@@ -4781,8 +4988,8 @@ function LegalView({ onBack, startTab }) {
         <div style={{ marginTop: 16 }}>
           {doc.body.map(([h, t]) => (
             <div key={h} style={{ marginBottom: 14 }}>
-              <div style={{ color: "#F5A623", fontSize: 13, fontWeight: 800, marginBottom: 4 }}>{h}</div>
-              <div style={{ color: "#C7CBD4", fontSize: 13, lineHeight: 1.8 }}>{t}</div>
+              <div style={{ color: "var(--accentText)", fontSize: 13, fontWeight: 800, marginBottom: 4 }}>{h}</div>
+              <div style={{ color: "var(--text2)", fontSize: 13, lineHeight: 1.8 }}>{t}</div>
             </div>
           ))}
         </div>
@@ -4791,113 +4998,94 @@ function LegalView({ onBack, startTab }) {
   );
 }
 
-// ------------------- iPhoneのカレンダーに入れる(.ics) -------------------
-const icsEscape = (t) => String(t || "").replace(/\\/g, "\\\\").replace(/;/g, "\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
-const icsFold = (line) => {
-  const out = [];
-  let rest = line;
-  while (rest.length > 60) { out.push(rest.slice(0, 60)); rest = " " + rest.slice(60); }
-  out.push(rest);
-  return out.join("\r\n");
+// ------------------- はじめての人向けの案内(実際に画面を操作しながら進む) -------------------
+// 画面の中の data-tour="..." の目印を光らせて、その場所を押してもらう。押して次の画面に進んだら自動で次の説明へ
+const tourStore = {
+  active: false, onFinish: null, listeners: new Set(),
+  set(active, onFinish) { this.active = active; this.onFinish = onFinish; this.listeners.forEach((l) => l()); },
+  subscribe(l) { this.listeners.add(l); return () => this.listeners.delete(l); },
 };
-function buildIcs(items, { startHour, hours, alarmMin }) {
-  const now = new Date();
-  const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}00Z`;
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//genbacho//JP", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:現場帳"];
-  items.forEach(({ date, idx, job }) => {
-    const d = date.replace(/-/g, "");
-    const endH = Math.min(23, startHour + hours);
-    const desc = [
-      job.contactName || job.contactPhone ? `担当：${job.contactName || ""} ${job.contactPhone || ""}`.trim() : "",
-      job.memo ? `内容：${job.memo}` : "",
-      "現場帳から追加",
-    ].filter(Boolean).join("\n");
-    lines.push("BEGIN:VEVENT");
-    lines.push(`UID:genbacho-${d}-${idx}-${encodeURIComponent((job.company || "") + (job.site || "")).slice(0, 40)}@genbacho`);
-    lines.push(`DTSTAMP:${stamp}`);
-    lines.push(`DTSTART:${d}T${pad(startHour)}0000`);
-    lines.push(`DTEND:${d}T${pad(endH)}0000`);
-    lines.push(icsFold(`SUMMARY:${icsEscape([job.company, job.site].filter(Boolean).join(" ") || "現場")}`));
-    if (job.siteAddress) lines.push(icsFold(`LOCATION:${icsEscape(job.siteAddress)}`));
-    lines.push(icsFold(`DESCRIPTION:${icsEscape(desc)}`));
-    if (alarmMin > 0) {
-      lines.push("BEGIN:VALARM", "ACTION:DISPLAY", icsFold(`DESCRIPTION:${icsEscape(job.company || "現場")}`), `TRIGGER:-PT${alarmMin}M`, "END:VALARM");
-    }
-    lines.push("END:VEVENT");
-  });
-  lines.push("END:VCALENDAR");
-  return lines.join("\r\n");
-}
-
-function IcsExportModal({ items, title, onClose }) {
-  const [startHour, setStartHour] = useState(8);
-  const [alarmMin, setAlarmMin] = useState(60);
-  const [done, setDone] = useState(false);
-  const download = () => {
-    const ics = buildIcs(items, { startHour, hours: 9, alarmMin });
-    const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "genbacho.ics";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    setDone(true);
-  };
-  return (
-    <Modal onClose={onClose}>
-      <div style={{ color: "#fff", fontSize: 15, fontWeight: 800, marginBottom: 4 }}>iPhoneのカレンダーに入れる</div>
-      <div style={{ color: "#8A8F9C", fontSize: 12, marginBottom: 12 }}>{title}（{items.length}件）</div>
-      <div style={{ color: "#C7CBD4", fontSize: 12, lineHeight: 1.7, marginBottom: 12 }}>
-        iPhoneの「カレンダー」に予定として入れると、ロック画面のウィジェットや通知でその日の現場が見られます。
-      </div>
-      <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>開始の時刻</div>
-      <ChipRow>
-        {[6, 7, 8, 9].map((h) => <Chip key={h} active={startHour === h} onClick={() => setStartHour(h)}>{h}:00</Chip>)}
-      </ChipRow>
-      <div style={{ color: "#C7CBD4", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>通知（ロック画面に出ます）</div>
-      <ChipRow>
-        {[[0, "なし"], [30, "30分前"], [60, "1時間前"], [120, "2時間前"], [600, "前日の夜"]].map(([v, l]) => <Chip key={v} active={alarmMin === v} onClick={() => setAlarmMin(v)}>{l}</Chip>)}
-      </ChipRow>
-      <button onClick={download} disabled={items.length === 0} style={{ ...modalBtnStyle, marginTop: 16, opacity: items.length === 0 ? 0.5 : 1 }}>カレンダー用のファイルを開く</button>
-      {done && (
-        <div style={{ color: "#8FD19E", fontSize: 12, marginTop: 10, lineHeight: 1.7 }}>
-          画面に「カレンダーに追加」が出たら、追加を押してください。出ない時は、ホーム画面のアイコンではなくSafariで現場帳を開いてもう一度試してください。
-          <br />※ 同じ予定を何回も入れると、カレンダーに重なって入ります。
-        </div>
-      )}
-    </Modal>
-  );
-}
-
-// ------------------- はじめての人向けの案内 -------------------
-const TUTORIAL_STEPS = [
-  { t: "現場帳へようこそ", b: "カレンダーに仕事を入れていくだけで、月末にワンタップで請求書（PDF）が作れるアプリです。まずは使い方を30秒で見ていきましょう。" },
-  { t: "① 日付をタップして仕事を入れる", b: "カレンダーの日付をタップ →「入力する」→「仕事を追加する」で、会社・現場名・人工などを入れて保存します。一度入れた会社や金額はボタンとして覚えるので、次からはタップだけで入ります。" },
-  { t: "② 毎日同じ現場ならまとめて", b: "同じ会社・同じ人工が続く時は、カレンダー下の「まとめて予定を編集する」で、何日分もまとめて入れられます。よく使う組み合わせは「ワンタップ登録」しておくと1回のタップで入ります。" },
-  { t: "③ 月末は合計をタップして請求書", b: "上のオレンジの「今月の合計」をタップすると、会社ごとの請求額が出ます。会社を選んで「請求書を作る」→「PDFを作成する」で完成。そのままLINEやメールで送れます。" },
-  { t: "最初に1つだけ設定を", b: "請求書の画面の「発行者名・振込先・登録番号・締め日の設定」に、自分の名前（屋号）と振込先を入れておくと、毎回自動で請求書に入ります。20日締めなどの会社は締め日もここで選べます。" },
+const TOUR_STEPS = [
+  { title: "現場帳へようこそ", body: "実際に1件入れて、請求書を作るところまで一緒にやってみよう。光っている所を押すと、次に進むよ。", next: "はじめる" },
+  { target: "today", title: "① 日付をタップ", body: "光っている日付（今日）をタップしてみて。", until: "peek-open" },
+  { target: "peek-open", title: "② 「入力する」を押す", body: "その日の仕事を入れる画面に進むよ。", until: "add-job" },
+  { target: "add-job", title: "③ 「仕事を追加する」を押す", body: "新しい仕事を入れる画面が開くよ。", until: "job-company" },
+  { target: "job-company", title: "④ 中身を入れて保存", body: "「＋」か下の欄に会社名を入れて、下にスクロールして人工（1日の金額）を選び、一番下の「保存する」を押してね。0円の予定でもOK。", untilGone: "job-company", untilPresent: "add-job", place: "bottom", noDim: true },
+  { target: "back-day", title: "⑤ カレンダーに戻る", body: "入れた仕事がこの日に並んだよ。左上の「＜」でカレンダーに戻ろう。", until: "month-total" },
+  { target: "month-total", title: "⑥ 月末はここをタップ", body: "オレンジの合計をタップすると、会社ごとの請求額と請求書の画面に進むよ。", until: "make-invoice", next: "とばす" },
+  { target: "make-invoice", title: "⑦ 請求書を作る", body: "会社を選んでこのボタンを押すと、請求書のプレビューが出るよ。（0円の予定だけの時は請求書は作られないので「とばす」でOK）", until: "pdf-create", next: "とばす" },
+  { target: "pdf-create", title: "⑧ PDFを作成", body: "「PDFを作成する」で請求書のPDFが完成。そのままLINEやメールで送れるよ。今は押しても押さなくてもOK。", next: "次へ" },
+  { title: "最後に「設定」も見てみてね", body: "カレンダー画面の一番下の「設定」で、請求書に載せる名前・振込先、予定をiPhoneのカレンダーに自動で追加（ロック画面に表示）、画面の色（ライト/ダーク）などが変えられるよ。案内はこれでおしまい！", next: "はじめる" },
 ];
-function TutorialOverlay({ onDone }) {
-  const [i, setI] = useState(0);
-  const step = TUTORIAL_STEPS[i];
-  const last = i === TUTORIAL_STEPS.length - 1;
+function TourHost() {
+  const [, force] = useState(0);
+  const [step, setStep] = useState(0);
+  const [rect, setRect] = useState(null);
+  const scrolledFor = useRef(-1);
+  useEffect(() => tourStore.subscribe(() => { setStep(0); force((n) => n + 1); }), []);
+  const active = tourStore.active;
+  // 案内のカードで画面の一番下(保存ボタンなど)が隠れないように、案内中だけ下に余白を足す
+  useEffect(() => {
+    if (!active) return undefined;
+    const prev = document.body.style.paddingBottom;
+    document.body.style.paddingBottom = "240px";
+    return () => { document.body.style.paddingBottom = prev; };
+  }, [active]);
+  const cur = TOUR_STEPS[step];
+  useEffect(() => {
+    if (!active || !cur) return undefined;
+    const tick = () => {
+      const q = (k) => document.querySelector(`[data-tour="${k}"]`);
+      // 次に進む条件
+      if (cur.until && q(cur.until) && !(cur.target && cur.target === cur.until)) { setStep((n) => n + 1); return; }
+      if (cur.untilGone && !q(cur.untilGone) && q(cur.untilPresent)) { setStep((n) => n + 1); return; }
+      const el = cur.target ? q(cur.target) : null;
+      if (el) {
+        if (scrolledFor.current !== step) { scrolledFor.current = step; el.scrollIntoView({ block: "center", behavior: "smooth" }); }
+        const r = el.getBoundingClientRect();
+        setRect({ x: r.left, y: r.top, w: r.width, h: r.height });
+      } else setRect(null);
+    };
+    tick();
+    const id = setInterval(tick, 250);
+    return () => clearInterval(id);
+  }, [active, step]);
+  if (!active || !cur) return null;
+  const finish = () => { const f = tourStore.onFinish; tourStore.set(false, null); if (f) f(); };
+  const goNext = () => (step >= TOUR_STEPS.length - 1 ? finish() : setStep(step + 1));
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const cardAtTop = cur.place === "bottom" ? false : rect ? rect.y + rect.h / 2 > vh * 0.5 : false;
+  const centered = !cur.target;
+  const pad = 6;
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 90, display: "flex", alignItems: "center", justifyContent: "center", padding: 18 }}>
-      <div style={{ width: "100%", maxWidth: 400, background: "#242832", border: "1px solid #F5A623", borderRadius: 18, padding: "22px 20px 18px" }}>
-        <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
-          {TUTORIAL_STEPS.map((_, k) => <div key={k} style={{ flex: 1, height: 4, borderRadius: 2, background: k <= i ? "#F5A623" : "#3A3F4C" }} />)}
+    <div style={{ position: "fixed", inset: 0, zIndex: 200, pointerEvents: centered ? "auto" : "none" }}>
+      <style>{`@keyframes tourPulse { 0%,100% { box-shadow: 0 0 0 9999px rgba(0,0,0,0.5), 0 0 0 0 rgba(245,166,35,0.9); } 50% { box-shadow: 0 0 0 9999px rgba(0,0,0,0.5), 0 0 0 8px rgba(245,166,35,0.25); } }`}</style>
+      {centered && <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.6)" }} />}
+      {!centered && rect && (
+        <div style={{ position: "absolute", left: rect.x - pad, top: rect.y - pad, width: rect.w + pad * 2, height: rect.h + pad * 2, borderRadius: 14, border: "3px solid #F5A623", animation: cur.noDim ? "none" : "tourPulse 1.4s ease-in-out infinite", pointerEvents: "none", transition: "all .2s" }} />
+      )}
+      <div
+        style={{
+          position: "absolute", left: 12, right: 12, pointerEvents: "auto",
+          ...(centered ? { top: "50%", transform: "translateY(-50%)" } : cardAtTop ? { top: "calc(env(safe-area-inset-top, 0px) + 12px)" } : { bottom: "calc(env(safe-area-inset-bottom, 0px) + 12px)" }),
+          maxWidth: 440, margin: "0 auto", background: "var(--card)", border: "1.5px solid #F5A623", borderRadius: 16, padding: "14px 16px", boxShadow: "0 8px 30px rgba(0,0,0,0.35)",
+        }}
+      >
+        <div style={{ display: "flex", gap: 4, marginBottom: 10 }}>
+          {TOUR_STEPS.map((_, k) => <div key={k} style={{ flex: 1, height: 3, borderRadius: 2, background: k <= step ? "#F5A623" : "var(--line)" }} />)}
         </div>
-        <div style={{ color: "#fff", fontSize: 18, fontWeight: 800, marginBottom: 10, lineHeight: 1.4 }}>{step.t}</div>
-        <div style={{ color: "#C7CBD4", fontSize: 14, lineHeight: 1.8, minHeight: 120 }}>{step.b}</div>
-        <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
-          {!last && <button onClick={onDone} style={{ flex: 1, background: "none", border: "1px solid #444A58", borderRadius: 10, padding: "12px", color: "#8A8F9C", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>スキップ</button>}
-          {i > 0 && <button onClick={() => setI(i - 1)} style={{ flex: 1, background: "#1C1F26", border: "1px solid #444A58", borderRadius: 10, padding: "12px", color: "#C7CBD4", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>戻る</button>}
-          <button onClick={() => (last ? onDone() : setI(i + 1))} style={{ flex: 2, background: "#F5A623", border: "none", borderRadius: 10, padding: "12px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" }}>{last ? "はじめる" : "次へ"}</button>
+        <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 800, marginBottom: 6 }}>{cur.title}</div>
+        <div style={{ color: "var(--text2)", fontSize: 13, lineHeight: 1.7 }}>{cur.body}</div>
+        {!centered && !rect && <div style={{ color: "var(--warn)", fontSize: 12, marginTop: 6 }}>※ 光らせる場所が見つからない時は、前の画面に戻ってみてね。</div>}
+        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          <button onClick={finish} style={{ flex: 1, background: "none", border: "1px solid var(--line)", borderRadius: 10, padding: "10px", color: "var(--text3)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+            {step >= TOUR_STEPS.length - 1 ? "閉じる" : "案内をやめる"}
+          </button>
+          {cur.next && (
+            <button onClick={goNext} style={{ flex: 2, background: "#F5A623", border: "none", borderRadius: 10, padding: "10px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" }}>{cur.next}</button>
+          )}
         </div>
-        <div style={{ color: "#6B7280", fontSize: 11, textAlign: "center", marginTop: 10 }}>この案内は、設定画面からいつでも見直せます</div>
+        <div style={{ color: "var(--text4)", fontSize: 11, textAlign: "center", marginTop: 8 }}>この案内は、設定画面からいつでも見直せます</div>
       </div>
     </div>
   );
@@ -4905,16 +5093,16 @@ function TutorialOverlay({ onDone }) {
 
 function SyncConflictScreen({ onChoose, localInfo, remoteInfo }) {
   const desc = (i) => (i && i.days > 0 ? `仕事が入っている日：${i.days}日（最後は${dateLabelOf(i.last)}）` : "仕事の入力なし");
-  const btn = { width: "100%", borderRadius: 12, padding: "14px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer", marginBottom: 10, border: "1px solid #3A3F4C", background: "#242832", color: "#fff" };
+  const btn = { width: "100%", borderRadius: 12, padding: "14px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer", marginBottom: 10, border: "1px solid var(--line)", background: "var(--card)", color: "var(--text)" };
   return (
     <FullScreenCenter>
-      <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10, textAlign: "center" }}>データが2か所にあります</div>
-      <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 18, textAlign: "center" }}>
+      <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 800, marginBottom: 10, textAlign: "center" }}>データが2か所にあります</div>
+      <div style={{ color: "var(--text3)", fontSize: 13, lineHeight: 1.7, marginBottom: 18, textAlign: "center" }}>
         この端末のデータと、クラウドに保存されているデータが違っています。どちらを使いますか？選ばなかった方は上書きされます。
       </div>
-      <button style={btn} onClick={() => onChoose(false)}>この端末のデータを使う<div style={{ color: "#F5C26B", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(localInfo)}</div><div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>クラウドの内容を、この端末の内容で置き換えます</div></button>
-      <button style={btn} onClick={() => onChoose(true)}>クラウドのデータを使う<div style={{ color: "#F5C26B", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(remoteInfo)}</div>{remoteInfo && remoteInfo.time && <div style={{ color: "#C7CBD4", fontSize: 11, marginTop: 2 }}>最後にクラウドに保存：{remoteInfo.time}</div>}<div style={{ color: "#8A8F9C", fontSize: 11, fontWeight: 500, marginTop: 4 }}>この端末の内容を、クラウドの内容で置き換えます</div></button>
-      <div style={{ color: "#6B7280", fontSize: 11, lineHeight: 1.6, textAlign: "center", marginTop: 6 }}>迷ったら、仕事が多く入っている方を選んでください。</div>
+      <button style={btn} onClick={() => onChoose(false)}>この端末のデータを使う<div style={{ color: "var(--warn)", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(localInfo)}</div><div style={{ color: "var(--text3)", fontSize: 11, fontWeight: 500, marginTop: 4 }}>クラウドの内容を、この端末の内容で置き換えます</div></button>
+      <button style={btn} onClick={() => onChoose(true)}>クラウドのデータを使う<div style={{ color: "var(--warn)", fontSize: 12, fontWeight: 700, marginTop: 6 }}>{desc(remoteInfo)}</div>{remoteInfo && remoteInfo.time && <div style={{ color: "var(--text2)", fontSize: 11, marginTop: 2 }}>最後にクラウドに保存：{remoteInfo.time}</div>}<div style={{ color: "var(--text3)", fontSize: 11, fontWeight: 500, marginTop: 4 }}>この端末の内容を、クラウドの内容で置き換えます</div></button>
+      <div style={{ color: "var(--text4)", fontSize: 11, lineHeight: 1.6, textAlign: "center", marginTop: 6 }}>迷ったら、仕事が多く入っている方を選んでください。</div>
     </FullScreenCenter>
   );
 }
@@ -4935,7 +5123,7 @@ function PasswordInput({ value, onChange, placeholder, autoComplete }) {
         aria-label={show ? "パスワードを隠す" : "パスワードを表示する"}
         style={{ position: "absolute", right: 4, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", padding: 10, cursor: "pointer", display: "flex" }}
       >
-        {show ? <EyeOff size={18} color="#8A8F9C" /> : <Eye size={18} color="#8A8F9C" />}
+        {show ? <EyeOff size={18} color="var(--text3)" /> : <Eye size={18} color="var(--text3)" />}
       </button>
     </div>
   );
@@ -4943,7 +5131,7 @@ function PasswordInput({ value, onChange, placeholder, autoComplete }) {
 
 function FullScreenCenter({ children }) {
   return (
-    <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px 16px", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
+    <div style={{ minHeight: "100vh", background: "var(--bg)", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px 16px", fontFamily: "'Zen Kaku Gothic New','Hiragino Sans',sans-serif" }}>
       <div style={{ width: "100%", maxWidth: 360 }}>{children}</div>
     </div>
   );
@@ -5015,8 +5203,8 @@ function LoginScreen() {
     return (
       <FullScreenCenter>
         <div style={{ textAlign: "center" }}>
-          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>確認メールを送りました</div>
-          <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7 }}>
+          <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>確認メールを送りました</div>
+          <div style={{ color: "var(--text3)", fontSize: 13, lineHeight: 1.7 }}>
             {email} に届いたメールのリンクを開いて、登録を完了してください。そのあとログインすると、発行元の確認待ちになります。確認が済み次第ご利用いただけます。
             <br />メールが届かない時は、迷惑メールフォルダも見てみてください。
           </div>
@@ -5031,11 +5219,11 @@ function LoginScreen() {
     return (
       <FullScreenCenter>
         <div style={{ textAlign: "center" }}>
-          <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>メールを送りました</div>
-          <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 20 }}>
+          <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>メールを送りました</div>
+          <div style={{ color: "var(--text3)", fontSize: 13, lineHeight: 1.7, marginBottom: 20 }}>
             {email} に届いたメールのリンクから、新しいパスワードを設定してください。
           </div>
-          <button onClick={() => { setResetSent(false); setMode("login"); }} style={{ background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 24px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログイン画面に戻る</button>
+          <button onClick={() => { setResetSent(false); setMode("login"); }} style={{ background: "var(--card2)", border: "none", borderRadius: 10, padding: "12px 24px", color: "var(--text)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ログイン画面に戻る</button>
         </div>
       </FullScreenCenter>
     );
@@ -5043,16 +5231,16 @@ function LoginScreen() {
 
   return (
     <FullScreenCenter>
-      <h1 style={{ color: "#F5A623", fontSize: 24, fontWeight: 800, margin: "0 0 24px", textAlign: "center" }}>現場帳</h1>
+      <h1 style={{ color: "var(--accentText)", fontSize: 24, fontWeight: 800, margin: "0 0 24px", textAlign: "center" }}>現場帳</h1>
       {mode === "forgot" ? (
         <form onSubmit={handleForgot} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ color: "#8A8F9C", fontSize: 12, lineHeight: 1.6 }}>登録したメールアドレスに、パスワードを設定し直すリンクを送ります。</div>
+          <div style={{ color: "var(--text3)", fontSize: 12, lineHeight: 1.6 }}>登録したメールアドレスに、パスワードを設定し直すリンクを送ります。</div>
           <input
             type="email" autoComplete="username" placeholder="メールアドレス" value={email}
             onChange={(e) => setEmail(e.target.value)}
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
-          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          {error && <div style={{ color: "var(--red)", fontSize: 12 }}>{error}</div>}
           <button
             type="submit" disabled={loading}
             style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
@@ -5068,7 +5256,7 @@ function LoginScreen() {
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
           <PasswordInput autoComplete="current-password" placeholder="パスワード" value={password} onChange={setPassword} />
-          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          {error && <div style={{ color: "var(--red)", fontSize: 12 }}>{error}</div>}
           <button
             type="submit" disabled={loading}
             style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
@@ -5089,7 +5277,7 @@ function LoginScreen() {
             style={{ ...inputStyle, width: "100%", boxSizing: "border-box", padding: "12px 14px" }}
           />
           <PasswordInput autoComplete="new-password" placeholder="パスワード（8文字以上）" value={password} onChange={setPassword} />
-          {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+          {error && <div style={{ color: "var(--red)", fontSize: 12 }}>{error}</div>}
           <button
             type="submit" disabled={loading}
             style={{ marginTop: 6, width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: loading ? "default" : "pointer", opacity: loading ? 0.7 : 1 }}
@@ -5101,20 +5289,20 @@ function LoginScreen() {
       {mode === "login" && (
         <button
           onClick={() => { setMode("forgot"); setError(""); }}
-          style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 16, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
+          style={{ background: "none", border: "none", color: "var(--text3)", fontSize: 12, marginTop: 16, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
         >
           パスワードを忘れた方
         </button>
       )}
       <button
         onClick={() => { setMode((m) => (m === "login" ? "signup" : "login")); setError(""); }}
-        style={{ background: "none", border: "none", color: "#8A8F9C", fontSize: 12, marginTop: 14, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
+        style={{ background: "none", border: "none", color: "var(--text3)", fontSize: 12, marginTop: 14, textAlign: "center", width: "100%", cursor: "pointer", textDecoration: "underline" }}
       >
         {mode === "login" ? "はじめての方はこちら（新規登録）" : "ログインはこちら"}
       </button>
       {mode === "signup" && (
-        <div style={{ color: "#6B7080", fontSize: 11, textAlign: "center", marginTop: 12, lineHeight: 1.6 }}>
-          登録すると<button onClick={() => setShowLegal(true)} style={{ background: "none", border: "none", color: "#F5A623", fontSize: 11, cursor: "pointer", textDecoration: "underline", padding: 0 }}>利用規約・プライバシー</button>に同意したものとします。
+        <div style={{ color: "var(--text4)", fontSize: 11, textAlign: "center", marginTop: 12, lineHeight: 1.6 }}>
+          登録すると<button onClick={() => setShowLegal(true)} style={{ background: "none", border: "none", color: "var(--accentText)", fontSize: 11, cursor: "pointer", textDecoration: "underline", padding: 0 }}>利用規約・プライバシー</button>に同意したものとします。
         </div>
       )}
     </FullScreenCenter>
@@ -5137,11 +5325,11 @@ function RecoveryScreen({ onDone }) {
   };
   return (
     <FullScreenCenter>
-      <h1 style={{ color: "#F5A623", fontSize: 22, fontWeight: 800, margin: "0 0 8px", textAlign: "center" }}>新しいパスワード</h1>
-      <div style={{ color: "#8A8F9C", fontSize: 12, textAlign: "center", marginBottom: 18 }}>8文字以上で設定してください。</div>
+      <h1 style={{ color: "var(--accentText)", fontSize: 22, fontWeight: 800, margin: "0 0 8px", textAlign: "center" }}>新しいパスワード</h1>
+      <div style={{ color: "var(--text3)", fontSize: 12, textAlign: "center", marginBottom: 18 }}>8文字以上で設定してください。</div>
       <form onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <PasswordInput autoComplete="new-password" placeholder="新しいパスワード" value={pw} onChange={setPw} />
-        {error && <div style={{ color: "#FF6B6B", fontSize: 12 }}>{error}</div>}
+        {error && <div style={{ color: "var(--red)", fontSize: 12 }}>{error}</div>}
         <button type="submit" disabled={loading} style={{ width: "100%", background: "linear-gradient(135deg,#F5A623,#E8871E)", border: "none", borderRadius: 10, padding: "13px 0", color: "#1C1F26", fontWeight: 800, fontSize: 15, cursor: "pointer", opacity: loading ? 0.7 : 1 }}>
           {loading ? "変更中…" : "パスワードを変更する"}
         </button>
@@ -5154,13 +5342,13 @@ function SuspendedScreen({ onLogout }) {
   return (
     <FullScreenCenter>
       <div style={{ textAlign: "center" }}>
-        <div style={{ color: "#fff", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>ご利用いただけません</div>
-        <div style={{ color: "#8A8F9C", fontSize: 13, lineHeight: 1.7, marginBottom: 24 }}>
+        <div style={{ color: "var(--text)", fontSize: 17, fontWeight: 800, marginBottom: 10 }}>ご利用いただけません</div>
+        <div style={{ color: "var(--text3)", fontSize: 13, lineHeight: 1.7, marginBottom: 24 }}>
           現在このアカウントはご利用いただけません。登録直後の方は発行元の確認をお待ちください。それ以外で心当たりがない場合は、発行元にお問い合わせください。
         </div>
         <button
           onClick={onLogout}
-          style={{ background: "#2E333F", border: "none", borderRadius: 10, padding: "12px 24px", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+          style={{ background: "var(--card2)", border: "none", borderRadius: 10, padding: "12px 24px", color: "var(--text)", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
         >
           ログアウト
         </button>
@@ -5239,7 +5427,7 @@ export default function AuthGate() {
 
   if (authLoading) {
     return (
-      <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <div style={{ minHeight: "100vh", background: "var(--bg)", display: "flex", alignItems: "center", justifyContent: "center" }}>
         <Loader2 size={28} color="#F5A623" style={{ animation: "spin 1s linear infinite" }} />
         <style>{`@keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }`}</style>
       </div>
@@ -5256,14 +5444,14 @@ export default function AuthGate() {
 
   if (session.user.id === ADMIN_USER_ID) {
     if (adminView === "calendar") {
-      return <InvoiceApp userId={session.user.id} onLogout={handleLogout} onBackToAdmin={() => setAdminView("admin")} />;
+      return <><InvoiceApp userId={session.user.id} onLogout={handleLogout} onBackToAdmin={() => setAdminView("admin")} /><TourHost /></>;
     }
     return <AdminPanel onLogout={handleLogout} onOpenCalendar={() => setAdminView("calendar")} />;
   }
 
   if (accessState === "checking") {
     return (
-      <div style={{ minHeight: "100vh", background: "#1C1F26", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <div style={{ minHeight: "100vh", background: "var(--bg)", display: "flex", alignItems: "center", justifyContent: "center" }}>
         <Loader2 size={28} color="#F5A623" style={{ animation: "spin 1s linear infinite" }} />
         <style>{`@keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }`}</style>
       </div>
@@ -5274,5 +5462,5 @@ export default function AuthGate() {
     return <SuspendedScreen onLogout={handleLogout} />;
   }
 
-  return <InvoiceApp userId={session.user.id} onLogout={handleLogout} />;
+  return <><InvoiceApp userId={session.user.id} onLogout={handleLogout} /><TourHost /></>;
 }
