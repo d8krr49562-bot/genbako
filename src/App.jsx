@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.34";
+const APP_VERSION = "Ver 3.42";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -540,12 +540,76 @@ const sortJobsByTime = (list) => list
   .sort(([a, ia], [b, ib]) => { const ta = a.startTime || "99:99"; const tb = b.startTime || "99:99"; return ta < tb ? -1 : ta > tb ? 1 : ia - ib; })
   .map(([j]) => j);
 const DEFAULT_AUTO_OT = { enabled: false, endOfDay: "17:00" };
+// ---------- スタンプ(カレンダーに出す1文字) ----------
+const STAMP_PRESETS = ["休", "☂️", "⭐", "🏠", "📝", "🎉"];
+// 入力から最初の1文字だけ取り出す(絵文字も1文字として数える)
+const oneGrapheme = (v) => {
+  const t = String(v || "").trim();
+  if (!t) return "";
+  try {
+    if (typeof Intl !== "undefined" && Intl.Segmenter) {
+      const it = new Intl.Segmenter("ja", { granularity: "grapheme" }).segment(t)[Symbol.iterator]().next();
+      return it.value ? it.value.segment : "";
+    }
+  } catch (e) { /* 古い端末 */ }
+  return Array.from(t)[0] || "";
+};
+const Stamp = ({ mark, size = 14, style }) => (mark ? (
+  <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: size + 6, height: size + 6, borderRadius: 6, background: "rgba(245,166,35,0.18)", border: "1px solid rgba(245,166,35,0.6)", color: "var(--accentText)", fontSize: size, fontWeight: 800, lineHeight: 1, flexShrink: 0, ...style }}>{mark}</span>
+) : null);
+function StampPicker({ value, onChange }) {
+  const [custom, setCustom] = useState(value && !STAMP_PRESETS.includes(value) ? value : "");
+  return (
+    <>
+      <ChipRow>
+        <Chip active={!value} onClick={() => { onChange(""); setCustom(""); }}>なし</Chip>
+        {STAMP_PRESETS.map((m) => (
+          <Chip key={m} active={value === m} onClick={() => { onChange(value === m ? "" : m); setCustom(""); }}>{m}</Chip>
+        ))}
+      </ChipRow>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
+        <span style={{ color: "var(--text3)", fontSize: 12, flexShrink: 0 }}>好きな1文字</span>
+        <input
+          value={custom}
+          onChange={(e) => { const g = oneGrapheme(e.target.value.slice(-8)); setCustom(g); onChange(g); }}
+          placeholder="例: 祝・現・🍺"
+          style={{ ...inputStyle, width: 120, boxSizing: "border-box", fontSize: 16, textAlign: "center" }}
+        />
+      </div>
+    </>
+  );
+}
+
+// 時間のプリセット("08:00〜17:00" / "08:00〜")。いつも時間の早い順に並べる
+const timeKeyOf = (start, end) => (start ? `${start}〜${end || ""}` : "");
+const sortTimePresets = (list) => [...new Set(list)].sort((a, b) => a.localeCompare(b));
+function TimePresetChips({ presets, current, onPick, editing, onDelete }) {
+  if (!presets || presets.length === 0) return null;
+  return (
+    <ChipRow>
+      {sortTimePresets(presets).map((t) => (
+        <ChipWithDelete key={t} editing={editing} onDelete={() => onDelete && onDelete(t)}>
+          <Chip active={current === t} onClick={() => (editing ? null : onPick(t))}>{t}</Chip>
+        </ChipWithDelete>
+      ))}
+    </ChipRow>
+  );
+}
+
+// ---------- 取引先ごとの色 ----------
+// ダーク・ライトどちらでも見やすい8色。新しい取引先には、まだ使われていない色から自動で付ける
+const COMPANY_PALETTE = ["#3B82F6", "#22A06B", "#8B5CF6", "#E64980", "#0EA5A4", "#E03131", "#D99A00", "#8D6E63"];
+let COMPANY_COLORS = {}; // InvoiceAppが設定値で上書きする
+const companyColor = (name) => (name && COMPANY_COLORS[name]) || "#8A8F9C";
+const ColorDot = ({ name, size = 8, style }) => (
+  <span aria-hidden="true" style={{ display: "inline-block", width: size, height: size, borderRadius: size, background: companyColor(name), flexShrink: 0, ...style }} />
+);
 const DEFAULT_LOCK_SCREEN = { enabled: false, token: null, alarm: "60" };
 // iPhoneのカレンダーが読みに来る、予定の配信先(Supabase Edge Function)
 const CALENDAR_FEED_BASE = "https://rowqfnkhpidsquutnzfq.supabase.co/functions/v1/calendar-feed";
 
 const emptyJob = (taxEnabled = false, taxRate = 10) => ({
-  startTime: "", endTime: "",
+  startTime: "", endTime: "", mark: "",
   company: "", site: "", siteAddress: "", contactName: "", contactPhone: "", personName: "", ninku: 0, overtimeMode: "time", overtimeMin: 0,
   overtimeRatePerHour: 2500, overtimeAmount: 0, expenses: [], transports: [], highways: [], extraPeople: [], memo: "",
   taxEnabled, taxRate,
@@ -570,6 +634,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [siteAddresses, setSiteAddresses] = useState({}); // 現場名 → 住所(現場名と住所をセットで覚える)
   const [expenseLabelPresets, setExpenseLabelPresets] = useState(["宿泊費"]); // 諸経費の項目名プリセット
   const [namePresets, setNamePresets] = useState([]); // 名前プリセット
+  const [timePresets, setTimePresets] = useState([]); // 時間のプリセット
   const [ninkuPresets, setNinkuPresets] = useState([25000, 20000, 18000]);
   const [overtimeRatePresets, setOvertimeRatePresets] = useState([2500]); // 時給換算プリセット
   const [comboPresets, setComboPresets] = useState([]); // セットプリセット
@@ -593,6 +658,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   const [lockScreen, setLockScreen] = useState({ ...DEFAULT_LOCK_SCREEN }); // 当日の予定をロック画面に表示(iPhoneのカレンダー連携)
   const [tutorialDone, setTutorialDone] = useState(true); // 使い方の案内を見たか(新しい人だけfalseで始まる)
   TAX_CATS = taxCats; // 計算用の共通設定に反映(画面を描くたびに最新にする)
+  const [companyColors, setCompanyColors] = useState({}); // 取引先ごとの色
+  COMPANY_COLORS = companyColors;
 
   const [loading, setLoading] = useState(true);
   const [saveStatus, setSaveStatus] = useState("idle");
@@ -637,12 +704,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setAlwaysTaxEnabled(!!data.alwaysTaxEnabled);
     setAlwaysTaxRate(data.alwaysTaxRate || 10);
     setTaxCats({ ...DEFAULT_TAX_CATS, ...(data.taxCats || {}) });
+    setCompanyColors(data.companyColors || {});
+    setTimePresets(data.timePresets || []);
     setTutorialDone(data.tutorialDone ?? true);
     setAutoOvertime({ ...DEFAULT_AUTO_OT, ...(data.autoOvertime || {}) });
     setLockScreen({ ...DEFAULT_LOCK_SCREEN, ...(data.lockScreen || {}) });
   };
 
-  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen });
+  const getDataObj = () => ({ entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen, companyColors, timePresets });
 
   useEffect(() => {
     try {
@@ -693,7 +762,27 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
       setSaveStatus("error");
       setSaveError(e && e.message ? e.message : String(e));
     }
-  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen, loading]);
+  }, [entries, companies, sitePresets, contactPresets, relations, askAddRelations, siteAddresses, expenseLabelPresets, namePresets, ninkuPresets, overtimeRatePresets, comboPresets, routes, highwayPresets, profile, paymentStatus, pdfLayout, alwaysTaxEnabled, alwaysTaxRate, taxCats, tutorialDone, autoOvertime, lockScreen, companyColors, timePresets, loading]);
+
+  // 取引先の一覧(プリセット＋入力済みの仕事)。色がまだ付いていない取引先には自動で色を付ける
+  const allCompanies = useMemo(() => {
+    const set = new Set(companies.filter(Boolean));
+    Object.keys(entries).sort().forEach((k) => (entries[k] || []).forEach((j) => { if (j.company) set.add(j.company); }));
+    return [...set];
+  }, [entries, companies]);
+  useEffect(() => {
+    if (loading) return;
+    const missing = allCompanies.filter((c) => !companyColors[c]);
+    if (missing.length === 0) return;
+    const next = { ...companyColors };
+    missing.forEach((c) => {
+      const used = {};
+      Object.values(next).forEach((col) => { used[col] = (used[col] || 0) + 1; });
+      const min = Math.min(...COMPANY_PALETTE.map((col) => used[col] || 0));
+      next[c] = COMPANY_PALETTE.find((col) => (used[col] || 0) === min);
+    });
+    setCompanyColors(next);
+  }, [allCompanies, loading]);
 
   // ---------- クラウド保存(同期) ----------
   const readSyncMeta = () => {
@@ -911,7 +1000,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
   };
 
   const addComboPreset = (job) => {
-    const { startTime, endTime, ...rest } = job; // 時間はワンタップ登録には入れない
+    const { startTime, endTime, mark, ...rest } = job; // 時間とスタンプはワンタップ登録には入れない
     setComboPresets((prev) => [...prev, { ...rest, id: Date.now() }]);
   };
   const removeComboPreset = (id) => {
@@ -1016,6 +1105,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         setContactPresets={setContactPresets}
         namePresets={namePresets}
         setNamePresets={setNamePresets}
+        timePresets={timePresets}
+        setTimePresets={setTimePresets}
         ninkuPresets={ninkuPresets}
         setNinkuPresets={setNinkuPresets}
         overtimeRatePresets={overtimeRatePresets}
@@ -1052,6 +1143,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         entries={entries}
         comboPresets={comboPresets}
         sitePresets={sitePresets}
+        timePresets={timePresets}
         companies={companies}
         ninkuPresets={ninkuPresets}
         alwaysTaxEnabled={alwaysTaxEnabled}
@@ -1144,6 +1236,9 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         setAutoOvertime={setAutoOvertime}
         lockScreen={lockScreen}
         setLockScreen={setLockScreen}
+        allCompanies={allCompanies}
+        companyColors={companyColors}
+        setCompanyColors={setCompanyColors}
         userId={userId}
         onShowTutorial={() => { setPeekDate(null); setView("calendar"); setTutorialDone(false); }}
       />
@@ -1234,7 +1329,16 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
               >
                 <span style={{ color: isPeeking ? "var(--accentText)" : hasData ? "var(--green)" : "var(--text2)", fontSize: 14, fontWeight: isToday || isPeeking ? 800 : 600, lineHeight: 1.1 }}>{day}</span>
                 {hasData && total > 0 && <span style={{ color: isPeeking ? "var(--accentText)" : "var(--green)", fontSize: 11, fontWeight: 800, lineHeight: 1.1, letterSpacing: -0.3, whiteSpace: "nowrap", maxWidth: "100%", overflow: "hidden" }}>{shortYen(total)}</span>}
-                {hasData && total === 0 && <span style={{ color: isPeeking ? "var(--accentText)" : "var(--blue)", fontSize: 10, fontWeight: 800, lineHeight: 1.1, whiteSpace: "nowrap" }}>予定</span>}
+                {hasData && total === 0 && !jobs.some((j) => j.mark) && <span style={{ color: isPeeking ? "var(--accentText)" : "var(--blue)", fontSize: 10, fontWeight: 800, lineHeight: 1.1, whiteSpace: "nowrap" }}>予定</span>}
+                {hasData && (
+                  <span style={{ display: "flex", gap: 2, marginTop: 2, justifyContent: "center" }}>
+                    {[...new Set(jobs.map((j) => j.company).filter(Boolean))].slice(0, 3).map((c) => <ColorDot key={c} name={c} size={6} />)}
+                  </span>
+                )}
+                {(() => {
+                  const marks = [...new Set(jobs.map((j) => j.mark).filter(Boolean))].slice(0, 2);
+                  return marks.length > 0 ? <span style={{ position: "absolute", top: 2, left: 3, fontSize: 11, lineHeight: 1, fontWeight: 800, color: "var(--accentText)" }}>{marks.join("")}</span> : null;
+                })()}
                 {isToday && !hasData && <span style={{ color: "var(--blue)", fontSize: 9, fontWeight: 800, lineHeight: 1 }}>今日</span>}
                 {jobs.length > 1 && (
                   <span style={{ position: "absolute", top: 2, right: 2, background: "#F5A623", color: "#1C1F26", fontSize: 9, fontWeight: 800, borderRadius: 6, padding: "0 4px", lineHeight: 1.3 }}>
@@ -1255,9 +1359,14 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
             {peekHasData && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
                 {peekJobs.map((j, idx) => (
-                  <div key={idx} onClick={() => openJobDetail(peekDate, idx)} style={{ display: "flex", justifyContent: "space-between", background: "var(--bg)", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
-                    <span style={{ color: "var(--text2)", fontSize: 12 }}>{j.startTime && <span style={{ color: "var(--blue)", fontWeight: 700 }}>{timeLabel(j)}　</span>}{j.company || "未設定"}{j.site ? `　${j.site}` : ""}</span>
-                    <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 700 }}>{yen(jobTotal(j))}</span>
+                  <div key={idx} onClick={() => openJobDetail(peekDate, idx)} style={{ background: "var(--bg)", borderRadius: 8, padding: "7px 10px", cursor: "pointer" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ color: "var(--text2)", fontSize: 12, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>{j.company && <ColorDot name={j.company} />}<Stamp mark={j.mark} size={12} />{j.startTime && <span style={{ color: "var(--blue)", fontWeight: 700, flexShrink: 0 }}>{timeLabel(j)}</span>}<span>{j.company || (j.mark ? "" : "未設定")}{j.site ? `　${j.site}` : ""}</span></span>
+                      <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 700, flexShrink: 0 }}>{yen(jobTotal(j))}</span>
+                    </div>
+                    {j.memo && (
+                      <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginTop: 4, paddingLeft: 14, lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{j.memo}</div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1477,11 +1586,12 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
             {jobs.map((j, idx) => (
-              <div key={idx} style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12 }}>
+              <div key={idx} style={{ background: "var(--card)", border: "1px solid var(--line)", borderLeft: `5px solid ${companyColor(j.company)}`, borderRadius: 12, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div onClick={() => onOpenEdit(idx)} style={{ background: "none", border: "none", textAlign: "left", flex: 1, cursor: "pointer", padding: 0, minWidth: 0 }}>
                     <div style={{ color: "var(--text)", fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
-                      {j.company || "未設定"}{j.site ? `　${j.site}` : ""}
+                      <Stamp mark={j.mark} />
+                      {j.company || (j.mark ? "" : "未設定")}{j.site ? `　${j.site}` : ""}
                       {j.extraPeople && j.extraPeople.length > 0 && (
                         <span style={{ background: "#F5A623", color: "#1C1F26", fontSize: 10, fontWeight: 800, borderRadius: 6, padding: "1px 6px" }}>
                           {j.extraPeople.length + 1}人
@@ -1490,6 +1600,9 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                     </div>
                     {j.startTime && (
                       <div style={{ color: "var(--blue)", fontSize: 12, fontWeight: 700, marginTop: 2 }}>🕗 {timeLabel(j)}</div>
+                    )}
+                    {j.memo && (
+                      <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 700, marginTop: 6, marginBottom: 2, lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{j.memo}</div>
                     )}
                     {(j.personName || (j.extraPeople && j.extraPeople.some((p) => p.name))) && (
                       <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2 }}>
@@ -1501,9 +1614,6 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
                     )}
                     {j.siteAddress && (
                       <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>住所：{j.siteAddress}</div>
-                    )}
-                    {j.memo && (
-                      <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>内容：{j.memo}</div>
                     )}
                     <div style={{ color: "var(--text4)", fontSize: 11, marginTop: 2 }}>人工{yen(j.ninku)} ／ 残業{yen(j.overtimeAmount)} ／ 燃料費{yen(transportsTotal(j.transports) + expensesTotal(splitLegacyTransportExpenses(j.expenses).transportLike))} ／ 高速代{yen(highwaysTotal(j.highways))} ／ 諸経費{yen(expensesTotal(splitLegacyTransportExpenses(j.expenses).other))}{totalTax(j) > 0 ? ` ／ 消費税${yen(totalTax(j))}` : ""}</div>
                   </div>
@@ -1561,7 +1671,7 @@ function DayJobsView({ dateKey, initialDetailIdx, jobs, comboPresets, sitePreset
               <X size={24} color="var(--text3)" />
             </button>
             <div style={{ color: "var(--accentText)", fontSize: 14, fontWeight: 800 }}>{y}/{m}/{d} の仕事</div>
-            <div style={{ color: "var(--text)", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4 }}>{jobs[detailIdx].company || "未設定"}</div>
+            <div style={{ color: "var(--text)", fontSize: 26, fontWeight: 800, marginTop: 10, lineHeight: 1.4, display: "flex", alignItems: "center", gap: 8 }}><Stamp mark={jobs[detailIdx].mark} size={20} />{jobs[detailIdx].company || (jobs[detailIdx].mark ? "" : "未設定")}</div>
 
             {(() => {
               const dj = jobs[detailIdx];
@@ -2053,10 +2163,11 @@ function SitePickModal({ sitePresets, setSitePresets, onPick, onClose }) {
   );
 }
 
-function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
+function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseLabelPresets, setExpenseLabelPresets, relations, setRelations, askAddRelations, siteAddresses, setSiteAddresses, companies, setCompanies, sitePresets, setSitePresets, contactPresets, setContactPresets, namePresets, setNamePresets, timePresets = [], setTimePresets, ninkuPresets, setNinkuPresets, overtimeRatePresets, setOvertimeRatePresets, onSaveCombo, comboPresets, routes, setRoutes, highwayPresets, setHighwayPresets, entries }) {
   const [company, setCompany] = useState(job.company || "");
   const [site, setSite] = useState(job.site || "");
   const [startTime, setStartTime] = useState(job.startTime || "");
+  const [mark, setMark] = useState(job.mark || "");
   const [endTime, setEndTime] = useState(job.endTime || "");
   const [autoOtNote, setAutoOtNote] = useState("");
   const [siteAddress, setSiteAddress] = useState(job.siteAddress || "");
@@ -2207,6 +2318,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
   const [editingCompanies, setEditingCompanies] = useState(false);
   const [editingSites, setEditingSites] = useState(false);
   const [editingNames, setEditingNames] = useState(false);
+  const [editingTimes, setEditingTimes] = useState(false);
   const [editingNinku, setEditingNinku] = useState(false);
   const [editingOvertimeRate, setEditingOvertimeRate] = useState(false);
   const [editingRoutes, setEditingRoutes] = useState(false);
@@ -2232,6 +2344,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
     if (type === "site") removeSitePreset(value);
     if (type === "contact") removeContactPreset(value);
     if (type === "name") removeNamePreset(value);
+    if (type === "time") setTimePresets((prev) => prev.filter((x) => x !== value));
     if (type === "ninku") removeNinkuPreset(value);
     if (type === "overtimeRate") removeOvertimeRatePreset(value);
     if (type === "route") removeRoutePreset(value);
@@ -2278,7 +2391,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
     taxEnabled: p.taxEnabled, taxRate: Number(p.taxRateStr || 0),
   });
   const buildJob = () => ({
-    startTime, endTime,
+    startTime, endTime, mark,
     company, site, siteAddress, contactName, contactPhone, personName, ninku: Number(ninku), overtimeMode, overtimeMin, overtimeRatePerHour, overtimeAmount,
     expenses, transports, highways, extraPeople: extraPeople.map(buildStoredPerson), memo,
     taxEnabled, taxRate: Number(taxRateStr || 0),
@@ -2321,6 +2434,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
     setShowAddExpense(false);
     setNewExpenseLabel("");
     setNewExpenseAmount("");
+    setSaveExpenseLabelPreset(false); // 毎回、自分で押した時だけ登録する
   };
 
   // ---- 燃料費(距離×単価。何回でも追加できる) ----
@@ -2406,7 +2520,10 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
           </div>
         </div>
 
-        <Section collapsible label="会社" tour="job-company">
+        <Section collapsible label="取引先（請求する相手の会社）" tour="job-company">
+          <div style={{ color: "var(--text3)", fontSize: 11, lineHeight: 1.6, marginBottom: 4 }}>
+            仕事をくれた会社＝請求書の宛先です。自分の会社名・屋号はここに入れません（自分の名前は「請求書の設定」に入れます）。
+          </div>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingCompanies} onClick={() => setEditingCompanies((v) => !v)} />
           </div>
@@ -2414,13 +2531,13 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
             items={companies}
             renderItem={(c) => (
               <ChipWithDelete key={c} editing={editingCompanies} onDelete={() => requestDelete("company", c, c)}>
-                <Chip active={company === c} onClick={() => (editingCompanies ? null : setCompany(c))}>{c}</Chip>
+                <Chip active={company === c} onClick={() => (editingCompanies ? null : setCompany(c))}><ColorDot name={c} style={{ marginRight: 5, verticalAlign: "middle" }} />{c}</Chip>
               </ChipWithDelete>
             )}
             trailing={!editingCompanies && <Chip onClick={() => setShowAddCompany(true)} isAdd><Plus size={14} /></Chip>}
           />
           {company && !companies.includes(company) && <PresetPrompt label={`「${company}」をプリセットに追加する？`} onYes={registerCompanyPreset} />}
-          <ManualInput placeholder="会社名を直接入力" value={company} onChange={setCompany} />
+          <ManualInput placeholder="例: 〇〇建設（請求する相手の会社名）" value={company} onChange={setCompany} />
         </Section>
 
         <Section collapsible label="現場名（任意）">
@@ -2444,6 +2561,21 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
         </Section>
 
         <Section collapsible label="時間（請求書には載りません）">
+          {timePresets.length > 0 && (
+            <>
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+                <EditToggleButton editing={editingTimes} onClick={() => setEditingTimes((v) => !v)} />
+              </div>
+              <TimePresetChips
+                presets={timePresets}
+                current={timeKeyOf(startTime, endTime)}
+                editing={editingTimes}
+                onDelete={(t) => requestDelete("time", t, t)}
+                onPick={(t) => { const [st, en] = t.split("〜"); setStartTime(st); changeEndTime(en || ""); }}
+              />
+              <div style={{ height: 10 }} />
+            </>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input type="time" value={startTime} onChange={(e) => setStartTime(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
             <span style={{ color: "var(--text3)", fontSize: 14 }}>〜</span>
@@ -2457,9 +2589,19 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
             {autoOvertime && autoOvertime.enabled ? `（定時${autoOvertime.endOfDay}より後の終了時刻を入れると、残業に自動で入ります）` : ""}
           </div>
           {autoOtNote && <div style={{ color: "var(--green)", fontSize: 12, marginTop: 6 }}>{autoOtNote}</div>}
+          {startTime && !timePresets.includes(timeKeyOf(startTime, endTime)) && (
+            <PresetPrompt label={`「${timeKeyOf(startTime, endTime)}」をプリセットに追加する？`} onYes={() => setTimePresets((prev) => sortTimePresets([...prev, timeKeyOf(startTime, endTime)]))} />
+          )}
         </Section>
 
-        <Section collapsible label="担当者（任意）">
+        <Section collapsible label="スタンプ（カレンダーに表示・任意）">
+          <div style={{ color: "var(--text3)", fontSize: 11, lineHeight: 1.6, marginBottom: 8 }}>
+            休みの日・雨の日・大事な日などに付けると、カレンダーの日付に小さく出ます。1文字（絵文字もOK）。
+          </div>
+          <StampPicker value={mark} onChange={setMark} />
+        </Section>
+
+        <Section collapsible label="取引先の担当者（任意）">
           <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8 }}>
             関係先ノートに登録した人から選べます（会社枠の担当者は、この仕事の会社名が一致した時だけ出ます）
           </div>
@@ -2492,7 +2634,10 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
         </Section>
 
 
-        <Section collapsible label="名前（任意）">
+        <Section collapsible label="現場に行った人（任意）">
+          <div style={{ color: "var(--text3)", fontSize: 11, lineHeight: 1.6, marginBottom: 4 }}>
+            自分ひとりで行ったなら自分の名前、人を出した時はその人の名前。請求書の明細に載ります。空のままでもOK。
+          </div>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             {namePresets.length > 0 && <EditToggleButton editing={editingNames} onClick={() => setEditingNames((v) => !v)} />}
           </div>
@@ -2508,10 +2653,10 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
           {personName && !namePresets.includes(personName) && (
             <PresetPrompt label={`「${personName}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, personName])} />
           )}
-          <ManualInput placeholder="例: 山田" value={personName} onChange={setPersonName} />
+          <ManualInput placeholder="例: 行った人の名前（自分なら自分の名前）" value={personName} onChange={setPersonName} />
         </Section>
 
-        <Section collapsible label="人工（1日あたり）">
+        <Section collapsible label="人工（1日あたり）" tour="job-ninku">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <EditToggleButton editing={editingNinku} onClick={() => setEditingNinku((v) => !v)} />
           </div>
@@ -2750,7 +2895,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
               </button>
             </div>
 
-            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>名前（任意）</div>
+            <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>一緒に行った人の名前（任意）</div>
             {namePresets.length > 0 && (
               <ChipRow>
                 {namePresets.map((n) => (
@@ -2758,7 +2903,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
                 ))}
               </ChipRow>
             )}
-            <ManualInput placeholder="例: 佐藤" value={p.name} onChange={(v) => updatePerson(p.id, { name: v })} />
+            <ManualInput placeholder="例: 佐藤（一緒に行った人の名前）" value={p.name} onChange={(v) => updatePerson(p.id, { name: v })} />
             {p.name && !namePresets.includes(p.name) && (
               <PresetPrompt label={`「${p.name}」をプリセットに追加する？`} onYes={() => setNamePresets((prev) => [...prev, p.name])} />
             )}
@@ -2953,15 +3098,15 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
           )}
         </div>
 
-        <button onClick={save} style={{ marginTop: 16, width: "100%", background: "#F5A623", border: "none", borderRadius: 12, padding: "14px", color: "#1C1F26", fontSize: 15, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}>
+        <button data-tour="job-save" onClick={save} style={{ marginTop: 16, width: "100%", background: "#F5A623", border: "none", borderRadius: 12, padding: "14px", color: "#1C1F26", fontSize: 15, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, cursor: "pointer" }}>
           <Check size={18} />保存する
         </button>
       </div>
 
       {showAddCompany && (
         <Modal onClose={() => setShowAddCompany(false)}>
-          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>会社を追加</div>
-          <input autoFocus value={newCompanyName} onChange={(e) => setNewCompanyName(e.target.value)} placeholder="会社名" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>取引先を追加</div>
+          <input autoFocus value={newCompanyName} onChange={(e) => setNewCompanyName(e.target.value)} placeholder="例: 〇〇建設（請求する相手の会社名）" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addCompany} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
@@ -2974,8 +3119,8 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
       )}
       {showAddName && (
         <Modal onClose={() => setShowAddName(false)}>
-          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>名前を追加</div>
-          <input autoFocus value={newPersonName} onChange={(e) => setNewPersonName(e.target.value)} placeholder="例: 山田" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
+          <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>現場に行った人を追加</div>
+          <input autoFocus value={newPersonName} onChange={(e) => setNewPersonName(e.target.value)} placeholder="例: 佐藤（行った人の名前）" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
           <button onClick={addNamePresetDirect} style={modalBtnStyle}>決定</button>
         </Modal>
       )}
@@ -2994,7 +3139,7 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
         </Modal>
       )}
       {showAddExpense && (
-        <Modal onClose={() => setShowAddExpense(false)}>
+        <Modal onClose={() => { setShowAddExpense(false); setSaveExpenseLabelPreset(false); }}>
           <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 10 }}>諸経費を追加</div>
           <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 6 }}>項目名</div>
           <input autoFocus value={newExpenseLabel} onChange={(e) => setNewExpenseLabel(e.target.value)} placeholder="例: 駐車場代" style={{ ...inputStyle, width: "100%", boxSizing: "border-box" }} />
@@ -3110,18 +3255,19 @@ function ChipWithDelete({ editing, onDelete, children }) {
 }
 
 // ------------------- まとめて予定追加画面 -------------------
-function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePresets, companies, ninkuPresets, alwaysTaxEnabled, alwaysTaxRate, onBack, onApply, onBulkDelete, onBulkTax }) {
+function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePresets, timePresets = [], companies, ninkuPresets, alwaysTaxEnabled, alwaysTaxRate, onBack, onApply, onBulkDelete, onBulkTax }) {
   const [mode, setMode] = useState("add"); // "add" | "delete" | "tax"
   const [year, setYear] = useState(initialYear);
   const [month, setMonth] = useState(initialMonth);
   const [selectedPreset, setSelectedPreset] = useState(comboPresets[0] || "custom");
   // ワンタップ登録がなくても、その場で会社と人工を選んで追加できる
   const [bulkStart, setBulkStart] = useState("");
+  const [bulkMark, setBulkMark] = useState("");
   const [bulkEnd, setBulkEnd] = useState("");
   const [customCompany, setCustomCompany] = useState(companies[companies.length - 1] || "");
   const [customNinku, setCustomNinku] = useState(ninkuPresets[0] ? String(ninkuPresets[0]) : "");
   const customJob = { ...emptyJob(alwaysTaxEnabled, alwaysTaxRate), company: customCompany.trim(), ninku: Number(customNinku || 0) };
-  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() ? customJob : null) : selectedPreset;
+  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() || bulkMark ? customJob : null) : selectedPreset;
   const [overrideSite, setOverrideSite] = useState(""); // 空なら現場名はプリセットのまま
   const [selectedDates, setSelectedDates] = useState([]); // ["2026-08-07", ...]
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
@@ -3147,7 +3293,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
     if (!effectivePreset || selectedDates.length === 0) return;
     const { id, ...job } = effectivePreset;
     const finalJob = overrideSite ? { ...job, site: overrideSite } : job;
-    onApply(selectedDates, { ...finalJob, startTime: bulkStart, endTime: bulkEnd });
+    onApply(selectedDates, { ...finalJob, startTime: bulkStart, endTime: bulkEnd, mark: bulkMark });
   };
 
   const selectedDatesWithData = selectedDates.filter((k) => (entries[k] || []).length > 0);
@@ -3199,16 +3345,16 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                   color: "var(--accentText)", fontSize: 12, fontWeight: 700, cursor: "pointer",
                 }}
               >
-                ＋ 会社と人工を選んで追加
+                ＋ 取引先と人工を選んで追加
               </button>
             </div>
             {selectedPreset === "custom" && (
               <div style={{ background: "var(--card)", border: "1px solid var(--line)", borderRadius: 12, padding: 12, marginBottom: 22 }}>
-                <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>会社</div>
+                <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 6 }}>取引先（請求する相手の会社）</div>
                 {companies.length > 0 && (
                   <RecentPresetChips items={companies} renderItem={(c) => <Chip key={c} active={customCompany === c} onClick={() => setCustomCompany(c)}>{c}</Chip>} />
                 )}
-                <ManualInput placeholder="会社名を入力" value={customCompany} onChange={setCustomCompany} />
+                <ManualInput placeholder="例: 〇〇建設（自社の予定なら「自社」など）" value={customCompany} onChange={setCustomCompany} />
                 <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, margin: "12px 0 6px" }}>人工（1日あたり）</div>
                 <RecentPresetChips items={ninkuPresets} renderItem={(v) => <Chip key={v} active={Number(customNinku) === v} onClick={() => setCustomNinku(String(v))}>{yen(v)}</Chip>} />
                 <ManualInput placeholder="金額を入力" value={customNinku} onChange={(v) => setCustomNinku(v.replace(/[^0-9]/g, ""))} numeric />
@@ -3237,10 +3383,23 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
             )}
 
             <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>時間（任意・請求書には載りません）</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 22 }}>
+            {timePresets.length > 0 && (
+              <div style={{ marginBottom: 8 }}>
+                <TimePresetChips
+                  presets={timePresets}
+                  current={timeKeyOf(bulkStart, bulkEnd)}
+                  onPick={(t) => { const [st, en] = t.split("〜"); if (timeKeyOf(bulkStart, bulkEnd) === t) { setBulkStart(""); setBulkEnd(""); } else { setBulkStart(st); setBulkEnd(en || ""); } }}
+                />
+              </div>
+            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>
               <input type="time" value={bulkStart} onChange={(e) => setBulkStart(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
               <span style={{ color: "var(--text3)", fontSize: 14 }}>〜</span>
               <input type="time" value={bulkEnd} onChange={(e) => setBulkEnd(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
+            </div>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>スタンプ（任意・休みの日など）</div>
+            <div style={{ marginBottom: 22 }}>
+              <StampPicker value={bulkMark} onChange={setBulkMark} />
             </div>
           </>
         )}
@@ -3337,7 +3496,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
                 fontSize: 15, fontWeight: 800, cursor: effectivePreset && selectedDates.length > 0 ? "pointer" : "not-allowed",
               }}
             >
-              {!effectivePreset ? "会社名を入れてください" : selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
+              {!effectivePreset ? "取引先かスタンプを入れてください" : selectedDates.length > 0 ? `${selectedDates.length}件の日付に追加する` : "日付を選んでください"}
             </button>
           </div>
         </div>
@@ -3644,6 +3803,7 @@ function InvoiceView({ year, month, entries, onBack, profile, setProfile, paymen
                 <div key={c} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", gap: 8 }}>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ color: "var(--text2)", fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                      <ColorDot name={c} />
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
                       {isPaid(c) && <span style={{ color: "var(--green)", fontSize: 10, fontWeight: 800, border: "1px solid var(--green)", borderRadius: 5, padding: "1px 5px", flexShrink: 0 }}>入金済</span>}
                     </div>
@@ -3991,7 +4151,8 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors }) {
+  const [colorOpenFor, setColorOpenFor] = useState(null);
   const [themePref, setThemePref] = useState(readThemePref());
   const changeTheme = (v) => { setThemePref(v); try { localStorage.setItem(THEME_KEY, v); } catch (e) { /* 無視 */ } applyTheme(v); };
   const [lockMsg, setLockMsg] = useState("");
@@ -4094,6 +4255,37 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
           )}
         </Section>
 
+        <Section label="取引先の色">
+          <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+            カレンダーや一覧で、取引先ごとに色が付きます。新しい取引先には自動で色が付きます。色の丸をタップすると変えられます。
+          </div>
+          {allCompanies.length === 0 && <div style={{ color: "var(--text4)", fontSize: 12 }}>まだ取引先がありません</div>}
+          {allCompanies.map((c) => (
+            <div key={c} style={{ borderTop: "1px solid var(--line)", padding: "8px 0" }}>
+              <button
+                onClick={() => setColorOpenFor(colorOpenFor === c ? null : c)}
+                style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, background: "none", border: "none", padding: 0, cursor: "pointer", textAlign: "left" }}
+              >
+                <span style={{ width: 22, height: 22, borderRadius: 11, background: companyColors[c] || "#8A8F9C", flexShrink: 0, border: "2px solid var(--card)", boxShadow: "0 0 0 1px var(--line)" }} />
+                <span style={{ color: "var(--text)", fontSize: 14, fontWeight: 700, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
+                <span style={{ color: "var(--text4)", fontSize: 11 }}>{colorOpenFor === c ? "閉じる" : "色を変える"}</span>
+              </button>
+              {colorOpenFor === c && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 10, paddingLeft: 32 }}>
+                  {COMPANY_PALETTE.map((col) => (
+                    <button
+                      key={col}
+                      aria-label="この色にする"
+                      onClick={() => { setCompanyColors((prev) => ({ ...prev, [c]: col })); setColorOpenFor(null); }}
+                      style={{ width: 30, height: 30, borderRadius: 15, background: col, cursor: "pointer", border: companyColors[c] === col ? "3px solid var(--text)" : "3px solid transparent", boxShadow: "0 0 0 1px var(--line)" }}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </Section>
+
         <Section label="画面の色">
           <ChipRow>
             {[["dark", "ダーク（黒）"], ["light", "ライト（白）"], ["auto", "iPhoneに合わせる"]].map(([v, l]) => (
@@ -4126,12 +4318,12 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
                 href={webcalUrl}
                 style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, marginTop: 14, background: "#F5A623", borderRadius: 12, padding: "13px", color: "#1C1F26", fontSize: 14, fontWeight: 800, textDecoration: "none" }}
               >
-                <CalendarPlus size={17} /> iPhoneのカレンダーに登録する（最初の1回だけ）
+                <CalendarPlus size={17} /> iPhoneのカレンダーに追加する（最初の1回だけ）
               </a>
               <div style={{ background: "var(--bg)", borderRadius: 10, padding: 12, marginTop: 10, color: "var(--text2)", fontSize: 12, lineHeight: 1.8 }}>
                 <div style={{ fontWeight: 800, marginBottom: 4 }}>やり方</div>
                 ① 上のボタンを押す<br />
-                ② 「照会」→「追加」を押す（名前は「現場帳」のままでOK）<br />
+                ② 確認の画面が出たら、「追加」を押す（「照会」「購読」と出ても、お金はかかりません。名前は「現場帳」のままでOK）<br />
                 ③ ロック画面を長押し →「カスタマイズ」→ ロック画面 → ウィジェットに「カレンダー」を追加<br />
                 <span style={{ color: "var(--text3)" }}>※ 反映が遅い時は、iPhoneの「設定 → アプリ → カレンダー → カレンダーアカウント → 照会カレンダー」で更新の間隔を確認してください。</span>
               </div>
@@ -4291,7 +4483,7 @@ function ProfileEditView({ profile, setProfile, onBack }) {
         </p>
 
         <Section label="発行者名（自分の名前・屋号など）">
-          <ManualInput placeholder="例: 山田太郎" value={issuerName} onChange={setIssuerName} />
+          <ManualInput placeholder="例: 田中電設 田中太郎（自分の屋号・名前）" value={issuerName} onChange={setIssuerName} />
         </Section>
 
         <Section label="登録番号（インボイス）">
@@ -5010,11 +5202,13 @@ const TOUR_STEPS = [
   { target: "today", title: "① 日付をタップ", body: "光っている日付（今日）をタップしてみて。", until: "peek-open" },
   { target: "peek-open", title: "② 「入力する」を押す", body: "その日の仕事を入れる画面に進むよ。", until: "add-job" },
   { target: "add-job", title: "③ 「仕事を追加する」を押す", body: "新しい仕事を入れる画面が開くよ。", until: "job-company" },
-  { target: "job-company", title: "④ 中身を入れて保存", body: "「＋」か下の欄に会社名を入れて、下にスクロールして人工（1日の金額）を選び、一番下の「保存する」を押してね。0円の予定でもOK。", untilGone: "job-company", untilPresent: "add-job", place: "bottom", noDim: true },
-  { target: "back-day", title: "⑤ カレンダーに戻る", body: "入れた仕事がこの日に並んだよ。左上の「＜」でカレンダーに戻ろう。", until: "month-total" },
-  { target: "month-total", title: "⑥ 月末はここをタップ", body: "オレンジの合計をタップすると、会社ごとの請求額と請求書の画面に進むよ。", until: "make-invoice", next: "とばす" },
-  { target: "make-invoice", title: "⑦ 請求書を作る", body: "会社を選んでこのボタンを押すと、請求書のプレビューが出るよ。（0円の予定だけの時は請求書は作られないので「とばす」でOK）", until: "pdf-create", next: "とばす" },
-  { target: "pdf-create", title: "⑧ PDFを作成", body: "「PDFを作成する」で請求書のPDFが完成。そのままLINEやメールで送れるよ。今は押しても押さなくてもOK。", next: "次へ" },
+  { target: "job-company", title: "④ 取引先を入れる", body: "仕事をくれた会社（請求書の宛先）の名前を入れてね。自分の会社名ではないよ。入れたら「次へ」。", next: "次へ", place: "bottom", noDim: true },
+  { target: "job-ninku", title: "⑤ 人工（1日の金額）を選ぶ", body: "その日の1人分の金額をボタンで選ぶか、入力してね。お金が発生しない自社の予定なら0円のままでOK。決めたら「次へ」。", next: "次へ", place: "bottom", noDim: true },
+  { target: "job-save", title: "⑥ 保存する", body: "これで1件入力完了。「保存する」を押してね。", untilGone: "job-company", untilPresent: "add-job" },
+  { target: "back-day", title: "⑦ カレンダーに戻る", body: "入れた仕事がこの日に並んだよ。左上の「＜」でカレンダーに戻ろう。", until: "month-total" },
+  { target: "month-total", title: "⑧ 月末はここをタップ", body: "オレンジの合計をタップすると、会社ごとの請求額と請求書の画面に進むよ。", until: "make-invoice", next: "とばす" },
+  { target: "make-invoice", title: "⑨ 請求書を作る", body: "会社を選んでこのボタンを押すと、請求書のプレビューが出るよ。（0円の予定だけの時は請求書は作られないので「とばす」でOK）", until: "pdf-create", next: "とばす" },
+  { target: "pdf-create", title: "⑩ PDFを作成", body: "「PDFを作成する」で請求書のPDFが完成。そのままLINEやメールで送れるよ。今は押しても押さなくてもOK。", next: "次へ" },
   { title: "最後に「設定」も見てみてね", body: "カレンダー画面の一番下の「設定」で、請求書に載せる名前・振込先、予定をiPhoneのカレンダーに自動で追加（ロック画面に表示）、画面の色（ライト/ダーク）などが変えられるよ。案内はこれでおしまい！", next: "はじめる" },
 ];
 function TourHost() {
@@ -5024,12 +5218,23 @@ function TourHost() {
   const scrolledFor = useRef(-1);
   useEffect(() => tourStore.subscribe(() => { setStep(0); force((n) => n + 1); }), []);
   const active = tourStore.active;
-  // 案内のカードで画面の一番下(保存ボタンなど)が隠れないように、案内中だけ下に余白を足す
+  // 案内中は、指で画面を動かせないようにする(迷子にならないように)。必要な場所へは案内が自動で動かす
+  // また、案内のカードで画面の一番下(保存ボタンなど)が隠れないように下に余白を足す
   useEffect(() => {
     if (!active) return undefined;
     const prev = document.body.style.paddingBottom;
-    document.body.style.paddingBottom = "240px";
-    return () => { document.body.style.paddingBottom = prev; };
+    document.body.style.paddingBottom = "260px";
+    const block = (e) => { if (!(e.target && e.target.closest && e.target.closest("[data-tour-card]"))) e.preventDefault(); };
+    document.addEventListener("touchmove", block, { passive: false });
+    document.addEventListener("wheel", block, { passive: false });
+    const prevOverscroll = document.documentElement.style.overscrollBehavior;
+    document.documentElement.style.overscrollBehavior = "none";
+    return () => {
+      document.body.style.paddingBottom = prev;
+      document.removeEventListener("touchmove", block);
+      document.removeEventListener("wheel", block);
+      document.documentElement.style.overscrollBehavior = prevOverscroll;
+    };
   }, [active]);
   const cur = TOUR_STEPS[step];
   useEffect(() => {
@@ -5041,14 +5246,25 @@ function TourHost() {
       if (cur.untilGone && !q(cur.untilGone) && q(cur.untilPresent)) { setStep((n) => n + 1); return; }
       const el = cur.target ? q(cur.target) : null;
       if (el) {
-        if (scrolledFor.current !== step) { scrolledFor.current = step; el.scrollIntoView({ block: "center", behavior: "smooth" }); }
+        if (scrolledFor.current !== step) { scrolledFor.current = step; el.scrollIntoView({ block: "center", behavior: "auto" }); }
+      }
+    };
+    // 光らせる枠の位置は毎フレーム追いかける(カクカクしないように)
+    let raf = 0;
+    let last = "";
+    const follow = () => {
+      const el = cur.target ? document.querySelector(`[data-tour="${cur.target}"]`) : null;
+      if (el) {
         const r = el.getBoundingClientRect();
-        setRect({ x: r.left, y: r.top, w: r.width, h: r.height });
-      } else setRect(null);
+        const key = `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`;
+        if (key !== last) { last = key; setRect({ x: r.left, y: r.top, w: r.width, h: r.height }); }
+      } else if (last !== "none") { last = "none"; setRect(null); }
+      raf = requestAnimationFrame(follow);
     };
     tick();
+    follow();
     const id = setInterval(tick, 250);
-    return () => clearInterval(id);
+    return () => { clearInterval(id); cancelAnimationFrame(raf); };
   }, [active, step]);
   if (!active || !cur) return null;
   const finish = () => { const f = tourStore.onFinish; tourStore.set(false, null); if (f) f(); };
@@ -5062,9 +5278,10 @@ function TourHost() {
       <style>{`@keyframes tourPulse { 0%,100% { box-shadow: 0 0 0 9999px rgba(0,0,0,0.5), 0 0 0 0 rgba(245,166,35,0.9); } 50% { box-shadow: 0 0 0 9999px rgba(0,0,0,0.5), 0 0 0 8px rgba(245,166,35,0.25); } }`}</style>
       {centered && <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.6)" }} />}
       {!centered && rect && (
-        <div style={{ position: "absolute", left: rect.x - pad, top: rect.y - pad, width: rect.w + pad * 2, height: rect.h + pad * 2, borderRadius: 14, border: "3px solid #F5A623", animation: cur.noDim ? "none" : "tourPulse 1.4s ease-in-out infinite", pointerEvents: "none", transition: "all .2s" }} />
+        <div style={{ position: "absolute", left: rect.x - pad, top: rect.y - pad, width: rect.w + pad * 2, height: rect.h + pad * 2, borderRadius: 14, border: "3px solid #F5A623", animation: cur.noDim ? "none" : "tourPulse 1.4s ease-in-out infinite", pointerEvents: "none" }} />
       )}
       <div
+        data-tour-card="1"
         style={{
           position: "absolute", left: 12, right: 12, pointerEvents: "auto",
           ...(centered ? { top: "50%", transform: "translateY(-50%)" } : cardAtTop ? { top: "calc(env(safe-area-inset-top, 0px) + 12px)" } : { bottom: "calc(env(safe-area-inset-bottom, 0px) + 12px)" }),
@@ -5085,7 +5302,7 @@ function TourHost() {
             <button onClick={goNext} style={{ flex: 2, background: "#F5A623", border: "none", borderRadius: 10, padding: "10px", color: "#1C1F26", fontWeight: 800, fontSize: 14, cursor: "pointer" }}>{cur.next}</button>
           )}
         </div>
-        <div style={{ color: "var(--text4)", fontSize: 11, textAlign: "center", marginTop: 8 }}>この案内は、設定画面からいつでも見直せます</div>
+        <div style={{ color: "var(--text4)", fontSize: 11, textAlign: "center", marginTop: 8 }}>案内中は画面が動かないようになっています。この案内は、設定画面からいつでも見直せます</div>
       </div>
     </div>
   );
