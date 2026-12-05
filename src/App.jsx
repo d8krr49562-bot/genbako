@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.48";
+const APP_VERSION = "Ver 3.49";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -617,7 +617,7 @@ const ColorDot = ({ name, size = 8, style }) => (
 );
 const DEFAULT_LOCK_SCREEN = { enabled: false, token: null, alarm: "60" };
 // iPhoneのカレンダーが読みに来る、予定の配信先(Supabase Edge Function)
-const CALENDAR_FEED_BASE = "https://rowqfnkhpidsquutnzfq.supabase.co/functions/v1/calendar-feed";
+const CALENDAR_FEED_BASE = "https://rowqfnkhpidsquutnzfq.supabase.co/functions/v1/swift-api";
 
 const emptyJob = (taxEnabled = false, taxRate = 10) => ({
   startTime: "", endTime: "", mark: "",
