@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.45";
+const APP_VERSION = "Ver 3.46";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -2625,9 +2625,9 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
 
         <Section collapsible label="休日・予定などの文字（カレンダーに表示・任意）">
           <div style={{ color: "var(--text3)", fontSize: 11, lineHeight: 1.6, marginBottom: 8 }}>
-            「休日」や「予定」など、この日は休む・予定があると決まっている日に付けると、カレンダーの日付に小さく出ます。3文字まで（絵文字もOK）。
+            「休日」や「予定」など、この日は休む・予定があると決まっている日に付けると、カレンダーの日付に小さく出ます。3文字まで（絵文字もOK）。「休日」を選ぶと人工は自動で0円になります（あとから金額を入れ直すこともできます）。
           </div>
-          <StampPicker value={mark} onChange={setMark} />
+          <StampPicker value={mark} onChange={(v) => { setMark(v); if (v === "休日") setNinku(0); }} />
         </Section>
 
         <Section collapsible label="取引先の担当者（任意）">
