@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.46";
+const APP_VERSION = "Ver 3.47";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -795,6 +795,18 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     setCompanyColors(next);
   }, [allCompanies, loading]);
 
+  // 仕事に入れた会社名は、自動で関係先ノートの会社枠にも入る
+  useEffect(() => {
+    if (loading) return;
+    const have = new Set((relations.companies || []).map((c) => (c.name || "").trim()));
+    const add = allCompanies.map((n) => n.trim()).filter((n) => n && !have.has(n));
+    if (add.length === 0) return;
+    setRelations((prev) => ({
+      ...prev,
+      companies: [...(prev.companies || []), ...add.filter((n, i) => add.indexOf(n) === i).map((n) => ({ id: newRelId(), name: n, what: "", memo: "", people: [], ninkuPresets: [], overtimeRatePresets: [] }))],
+    }));
+  }, [allCompanies, relations, loading]);
+
   // ---------- クラウド保存(同期) ----------
   const readSyncMeta = () => {
     try {
@@ -1235,6 +1247,8 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         relations={relations}
         setRelations={setRelations}
         onBack={() => setView("calendar")}
+        entries={entries}
+        onRemoveCompany={removeCompany}
       />
     );
   }
@@ -1265,8 +1279,6 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         allCompanies={allCompanies}
         companyColors={companyColors}
         setCompanyColors={setCompanyColors}
-        entries={entries}
-        onRemoveCompany={removeCompany}
         onResetAll={resetAllData}
         userId={userId}
         onShowTutorial={() => { setPeekDate(null); setView("calendar"); setTutorialDone(false); }}
@@ -4097,8 +4109,16 @@ function RelPersonRow({ person, onChange, onDelete }) {
   );
 }
 
-function RelationsView({ relations, setRelations, onBack }) {
+function RelationsView({ relations, setRelations, onBack, entries = {}, onRemoveCompany }) {
   const [tab, setTab] = useState("company");
+  const [editing, setEditing] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState(null);
+  const jobCountOf = (name) => Object.values(entries).reduce((n, arr) => n + (arr || []).filter((j) => j.company === name).length, 0);
+  const removeRelCompany = (c, withJobs) => {
+    setRelations((prev) => ({ ...prev, companies: (prev.companies || []).filter((x) => x.id !== c.id) }));
+    if (c.name && onRemoveCompany) onRemoveCompany(c.name, withJobs);
+    setRemoveTarget(null);
+  };
   const [openId, setOpenId] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const [addName, setAddName] = useState("");
@@ -4141,7 +4161,13 @@ function RelationsView({ relations, setRelations, onBack }) {
       <div style={{ maxWidth: 480, margin: "0 auto", padding: "18px 16px 60px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <button onClick={onBack} style={iconBtnStyle}><ChevronLeft size={22} color="#F5A623" /></button>
-          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800 }}>関係先ノート</div>
+          <div style={{ color: "var(--text)", fontSize: 18, fontWeight: 800, flex: 1 }}>関係先ノート</div>
+          <button
+            onClick={() => setEditing((v) => !v)}
+            style={{ background: editing ? "#F5A623" : "var(--card)", border: "1px solid #F5A623", borderRadius: 10, padding: "6px 14px", color: editing ? "#1C1F26" : "var(--accentText)", fontSize: 13, fontWeight: 800, cursor: "pointer" }}
+          >
+            {editing ? "完了" : "編集"}
+          </button>
         </div>
 
         <ChipRow>
@@ -4155,8 +4181,16 @@ function RelationsView({ relations, setRelations, onBack }) {
         </div>
 
         {tab === "company" && companies.map((c) => (
-          <div key={c.id} onClick={() => setOpenId(c.id)} style={{ ...relCardStyle, cursor: "pointer" }}>
-            <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 800 }}>{c.name || "（名前なし）"}</div>
+          <div key={c.id} onClick={() => (editing ? null : setOpenId(c.id))} style={{ ...relCardStyle, cursor: editing ? "default" : "pointer", position: "relative" }}>
+            {editing && (
+              <button
+                onClick={(e) => { e.stopPropagation(); setRemoveTarget(c); }}
+                style={{ position: "absolute", top: 10, right: 10, background: "var(--red)", border: "none", borderRadius: 8, padding: "5px 12px", color: "var(--text)", fontSize: 12, fontWeight: 800, cursor: "pointer" }}
+              >
+                削除
+              </button>
+            )}
+            <div style={{ color: "var(--text)", fontSize: 16, fontWeight: 800, paddingRight: editing ? 60 : 0 }}>{c.name || "（名前なし）"}</div>
             {c.what && <div style={{ color: "var(--text2)", fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>{c.what}</div>}
             <div style={{ color: "var(--text3)", fontSize: 11, marginTop: 8 }}>
               担当 {(c.people || []).length}人{(c.ninkuPresets || []).length > 0 ? `　人工 ${yen(c.ninkuPresets[0])}〜` : ""}
@@ -4183,6 +4217,28 @@ function RelationsView({ relations, setRelations, onBack }) {
         </button>
       </div>
 
+      {removeTarget && (() => {
+        const n = removeTarget.name ? jobCountOf(removeTarget.name) : 0;
+        const btn = { flex: 1, borderRadius: 10, padding: "11px", fontWeight: 700, fontSize: 13, cursor: "pointer" };
+        return (
+          <Modal onClose={() => setRemoveTarget(null)}>
+            <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>「{removeTarget.name || "（名前なし）"}」を消しますか？</div>
+            <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 14, lineHeight: 1.7 }}>
+              {n > 0 ? `この会社の仕事が${n}件あります。どちらかを選んでください。担当者のメモなど、ノートの内容も消えます。` : "ノートの内容（担当者・メモなど）も消えます。元に戻せません。"}
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {n > 0 && (
+                <button onClick={() => removeRelCompany(removeTarget, true)} style={{ ...btn, background: "var(--red)", border: "none", color: "var(--text)" }}>仕事（{n}件）ごと消す</button>
+              )}
+              <button onClick={() => removeRelCompany(removeTarget, false)} style={{ ...btn, background: n > 0 ? "var(--card)" : "var(--red)", border: n > 0 ? "1px solid var(--line)" : "none", color: "var(--text)" }}>
+                {n > 0 ? "仕事は残して、会社名だけ空にする" : "消す"}
+              </button>
+              <button onClick={() => setRemoveTarget(null)} style={{ ...btn, background: "none", border: "1px solid var(--line)", color: "var(--text2)" }}>キャンセル</button>
+            </div>
+          </Modal>
+        );
+      })()}
+
       {showAdd && (
         <Modal onClose={() => setShowAdd(false)}>
           <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 12 }}>{tab === "company" ? "会社を追加" : "個人を追加"}</div>
@@ -4197,11 +4253,9 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors, entries = {}, onRemoveCompany, onResetAll }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors, onResetAll }) {
   const [colorOpenFor, setColorOpenFor] = useState(null);
-  const [removeTarget, setRemoveTarget] = useState(null);
   const [confirmReset, setConfirmReset] = useState(false);
-  const jobCountOf = (c) => Object.values(entries).reduce((n, arr) => n + (arr || []).filter((j) => j.company === c).length, 0);
   const [themePref, setThemePref] = useState(readThemePref());
   const changeTheme = (v) => { setThemePref(v); try { localStorage.setItem(THEME_KEY, v); } catch (e) { /* 無視 */ } applyTheme(v); };
   const [lockMsg, setLockMsg] = useState("");
@@ -4327,12 +4381,6 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
                 <span style={{ color: "var(--text)", fontSize: 14, fontWeight: 700, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
                 <span style={{ color: "var(--text4)", fontSize: 11 }}>{colorOpenFor === c ? "閉じる" : "色を変える"}</span>
               </button>
-              <button
-                onClick={() => setRemoveTarget(c)}
-                style={{ marginTop: 6, marginLeft: 32, background: "none", border: "1px solid var(--line)", borderRadius: 8, padding: "4px 10px", color: "var(--red)", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
-              >
-                この取引先を消す
-              </button>
               {colorOpenFor === c && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 10, paddingLeft: 32 }}>
                   {COMPANY_PALETTE.map((col) => (
@@ -4347,29 +4395,6 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
               )}
             </div>
           ))}
-          {removeTarget && (() => {
-            const n = jobCountOf(removeTarget);
-            const btn = { flex: 1, borderRadius: 10, padding: "11px", fontWeight: 700, fontSize: 13, cursor: "pointer" };
-            return (
-              <Modal onClose={() => setRemoveTarget(null)}>
-                <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>「{removeTarget}」を消しますか？</div>
-                <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 14, lineHeight: 1.7 }}>
-                  {n > 0 ? `この取引先の仕事が${n}件あります。どちらかを選んでください。` : "この取引先を、登録と色の一覧から消します。"}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {n > 0 && (
-                    <button onClick={() => { onRemoveCompany(removeTarget, true); setRemoveTarget(null); }} style={{ ...btn, background: "var(--red)", border: "none", color: "var(--text)" }}>
-                      仕事（{n}件）ごと消す
-                    </button>
-                  )}
-                  <button onClick={() => { onRemoveCompany(removeTarget, false); setRemoveTarget(null); }} style={{ ...btn, background: "var(--card)", border: "1px solid var(--line)", color: "var(--text)" }}>
-                    {n > 0 ? "仕事は残して、取引先の名前だけ空にする" : "消す"}
-                  </button>
-                  <button onClick={() => setRemoveTarget(null)} style={{ ...btn, background: "none", border: "1px solid var(--line)", color: "var(--text2)" }}>キャンセル</button>
-                </div>
-              </Modal>
-            );
-          })()}
         </Section>
 
         <Section label="画面の色">
