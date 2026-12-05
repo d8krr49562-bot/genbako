@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.47";
+const APP_VERSION = "Ver 3.48";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -954,9 +954,6 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
       return next;
     });
   };
-  const resetAllData = () => {
-    applyData({ profile, tutorialDone: true, pdfLayout, taxCats, autoOvertime, lockScreen, alwaysTaxEnabled, alwaysTaxRate, askAddRelations });
-  };
   const exportData = () => {
     const blob = new Blob([JSON.stringify(getDataObj(), null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -1279,7 +1276,6 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         allCompanies={allCompanies}
         companyColors={companyColors}
         setCompanyColors={setCompanyColors}
-        onResetAll={resetAllData}
         userId={userId}
         onShowTutorial={() => { setPeekDate(null); setView("calendar"); setTutorialDone(false); }}
       />
@@ -4253,9 +4249,8 @@ function RelationsView({ relations, setRelations, onBack, entries = {}, onRemove
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors, onResetAll }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors }) {
   const [colorOpenFor, setColorOpenFor] = useState(null);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [themePref, setThemePref] = useState(readThemePref());
   const changeTheme = (v) => { setThemePref(v); try { localStorage.setItem(THEME_KEY, v); } catch (e) { /* 無視 */ } applyTheme(v); };
   const [lockMsg, setLockMsg] = useState("");
@@ -4273,7 +4268,7 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
     const { error } = await supabase.from("calendar_feeds").upsert({ user_id: userId, token });
     setLockBusy(false);
     if (error) {
-      setLockMsg(navigator.onLine ? "まだ準備ができていません（Supabaseの設定が必要です）。" : "電波のある所でオンにしてください。");
+      setLockMsg(navigator.onLine ? `まだ準備ができていません（Supabaseの設定が必要です）。エラー内容：${(error && error.message) || "不明"}` : "電波のある所でオンにしてください。");
       return;
     }
     setLockScreen((prev) => ({ ...prev, enabled: true, token }));
@@ -4497,26 +4492,6 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             <Chip active={false} onClick={onExport}>データを書き出す</Chip>
             <Chip active={false} onClick={() => fileRef.current && fileRef.current.click()}>ファイルから復元</Chip>
           </ChipRow>
-          <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-            <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8, lineHeight: 1.6 }}>
-              テストで入れた予定や取引先を、まとめて消したい時に使います。請求元の情報（会社名・振込先など）と設定は残ります。
-            </div>
-            <button onClick={() => setConfirmReset(true)} style={{ background: "none", border: "1px solid var(--red)", borderRadius: 10, padding: "9px 14px", color: "var(--red)", fontSize: 12, fontWeight: 800, cursor: "pointer" }}>
-              予定と登録を全部消す
-            </button>
-          </div>
-          {confirmReset && (
-            <Modal onClose={() => setConfirmReset(false)}>
-              <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>全部消しますか？</div>
-              <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16, lineHeight: 1.7 }}>
-                すべての予定、取引先、現場名などの登録を消します。元に戻せません。心配な時は、先に「データを書き出す」で保管してください。
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button onClick={() => setConfirmReset(false)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
-                <button onClick={() => { onResetAll(); setConfirmReset(false); }} style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>全部消す</button>
-              </div>
-            </Modal>
-          )}
           <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickFile} style={{ display: "none" }} />
           {restoreMsg && <div style={{ color: "var(--red)", fontSize: 12, marginTop: 8 }}>{restoreMsg}</div>}
           {pendingRestore && (
