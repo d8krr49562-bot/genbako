@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.43";
+const APP_VERSION = "Ver 3.44";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -540,8 +540,8 @@ const sortJobsByTime = (list) => list
   .sort(([a, ia], [b, ib]) => { const ta = a.startTime || "99:99"; const tb = b.startTime || "99:99"; return ta < tb ? -1 : ta > tb ? 1 : ia - ib; })
   .map(([j]) => j);
 const DEFAULT_AUTO_OT = { enabled: false, endOfDay: "17:00" };
-// ---------- スタンプ(カレンダーに出す1文字) ----------
-const STAMP_PRESETS = ["休", "☂️", "⭐", "🏠", "📝", "🎉"];
+// ---------- スタンプ(カレンダーに出す短い文字。3文字まで) ----------
+const STAMP_PRESETS = ["休日", "予定", "☂️", "⭐", "🏠", "🎉"];
 // 入力から最初の1文字だけ取り出す(絵文字も1文字として数える)
 const oneGrapheme = (v) => {
   const t = String(v || "").trim();
@@ -553,6 +553,17 @@ const oneGrapheme = (v) => {
     }
   } catch (e) { /* 古い端末 */ }
   return Array.from(t)[0] || "";
+};
+// 入力から最初の3文字まで取り出す(「休日」「予定」「祝」など。絵文字も1文字)
+const shortMark = (v) => {
+  const t = String(v || "").trim();
+  if (!t) return "";
+  try {
+    if (typeof Intl !== "undefined" && Intl.Segmenter) {
+      return Array.from(new Intl.Segmenter("ja", { granularity: "grapheme" }).segment(t)).slice(0, 3).map((x) => x.segment).join("");
+    }
+  } catch (e) { /* 古い端末 */ }
+  return Array.from(t).slice(0, 3).join("");
 };
 const Stamp = ({ mark, size = 14, style }) => (mark ? (
   <span style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", minWidth: size + 6, height: size + 6, borderRadius: 6, background: "rgba(245,166,35,0.18)", border: "1px solid rgba(245,166,35,0.6)", color: "var(--accentText)", fontSize: size, fontWeight: 800, lineHeight: 1, flexShrink: 0, ...style }}>{mark}</span>
@@ -568,12 +579,12 @@ function StampPicker({ value, onChange }) {
         ))}
       </ChipRow>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
-        <span style={{ color: "var(--text3)", fontSize: 12, flexShrink: 0 }}>好きな1文字</span>
+        <span style={{ color: "var(--text3)", fontSize: 12, flexShrink: 0 }}>好きな文字（3文字まで）</span>
         <input
           value={custom}
-          onChange={(e) => { const g = oneGrapheme(e.target.value.slice(-8)); setCustom(g); onChange(g); }}
-          placeholder="例: 祝・現・🍺"
-          style={{ ...inputStyle, width: 120, boxSizing: "border-box", fontSize: 16, textAlign: "center" }}
+          onChange={(e) => { const g = shortMark(e.target.value); setCustom(g); onChange(g); }}
+          placeholder="例: 休日・祝・🍺"
+          style={{ ...inputStyle, width: 130, boxSizing: "border-box", fontSize: 16, textAlign: "center" }}
         />
       </div>
     </>
@@ -597,8 +608,8 @@ function TimePresetChips({ presets, current, onPick, editing, onDelete }) {
 }
 
 // ---------- 取引先ごとの色 ----------
-// ダーク・ライトどちらでも見やすい8色。新しい取引先には、まだ使われていない色から自動で付ける
-const COMPANY_PALETTE = ["#3B82F6", "#22A06B", "#8B5CF6", "#E64980", "#0EA5A4", "#E03131", "#D99A00", "#8D6E63"];
+// 赤・青・橙・緑…と暖色と寒色を交互に並べた8色(ダーク・ライトどちらでも見やすい)。新しい取引先には、まだ使われていない色から自動で付ける
+const COMPANY_PALETTE = ["#E03131", "#3B82F6", "#F97316", "#22A06B", "#EAB308", "#8B5CF6", "#EC4899", "#92400E"];
 let COMPANY_COLORS = {}; // InvoiceAppが設定値で上書きする
 const companyColor = (name) => (name && COMPANY_COLORS[name]) || "#8A8F9C";
 const ColorDot = ({ name, size = 8, style }) => (
@@ -1355,7 +1366,7 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
                 )}
                 {(() => {
                   const marks = [...new Set(jobs.map((j) => j.mark).filter(Boolean))].slice(0, 2);
-                  return marks.length > 0 ? <span style={{ position: "absolute", top: 2, left: 3, fontSize: 11, lineHeight: 1, fontWeight: 800, color: "var(--accentText)" }}>{marks.join("")}</span> : null;
+                  return marks.length > 0 ? <span style={{ position: "absolute", top: 3, left: 3, fontSize: marks.join("").length > 1 ? 10 : 11, lineHeight: 1.25, fontWeight: 800, color: "var(--accentText)", letterSpacing: -0.3, maxWidth: "70%", overflow: "hidden", whiteSpace: "nowrap" }}>{marks.join("")}</span> : null;
                 })()}
                 {isToday && !hasData && <span style={{ color: "var(--blue)", fontSize: 9, fontWeight: 800, lineHeight: 1 }}>今日</span>}
                 {jobs.length > 1 && (
@@ -2612,9 +2623,9 @@ function JobDetail({ dateKey, job, isNew, autoOvertime, onSave, onBack, expenseL
           )}
         </Section>
 
-        <Section collapsible label="スタンプ（カレンダーに表示・任意）">
+        <Section collapsible label="休日・予定などの文字（カレンダーに表示・任意）">
           <div style={{ color: "var(--text3)", fontSize: 11, lineHeight: 1.6, marginBottom: 8 }}>
-            休みの日・雨の日・大事な日などに付けると、カレンダーの日付に小さく出ます。1文字（絵文字もOK）。
+            「休日」や「予定」など、この日は休む・予定があると決まっている日に付けると、カレンダーの日付に小さく出ます。3文字まで（絵文字もOK）。
           </div>
           <StampPicker value={mark} onChange={setMark} />
         </Section>
@@ -3415,7 +3426,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
               <span style={{ color: "var(--text3)", fontSize: 14 }}>〜</span>
               <input type="time" value={bulkEnd} onChange={(e) => setBulkEnd(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0, boxSizing: "border-box", fontSize: 16 }} />
             </div>
-            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>スタンプ（任意・休みの日など）</div>
+            <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>休日・予定などの文字（任意）。休むと決まっている日は「休日」を選んでください</div>
             <div style={{ marginBottom: 22 }}>
               <StampPicker value={bulkMark} onChange={setBulkMark} />
             </div>
@@ -4281,6 +4292,14 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             カレンダーや一覧で、取引先ごとに色が付きます。新しい取引先には自動で色が付きます。色の丸をタップすると変えられます。
           </div>
           {allCompanies.length === 0 && <div style={{ color: "var(--text4)", fontSize: 12 }}>まだ取引先がありません</div>}
+          {allCompanies.length > 1 && (
+            <button
+              onClick={() => { const next = {}; allCompanies.forEach((c, i) => { next[c] = COMPANY_PALETTE[i % COMPANY_PALETTE.length]; }); setCompanyColors(next); }}
+              style={{ marginBottom: 8, background: "none", border: "1px solid var(--line)", borderRadius: 10, padding: "8px 12px", color: "var(--text2)", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+            >
+              色を見やすく自動で振り直す
+            </button>
+          )}
           {allCompanies.map((c) => (
             <div key={c} style={{ borderTop: "1px solid var(--line)", padding: "8px 0" }}>
               <button
