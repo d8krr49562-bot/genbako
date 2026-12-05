@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.42";
+const APP_VERSION = "Ver 3.43";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -919,6 +919,21 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
     }
   };
 
+  const removeCompany = (name, withJobs) => {
+    setCompanies((prev) => prev.filter((x) => x !== name));
+    setCompanyColors((prev) => { const n = { ...prev }; delete n[name]; return n; });
+    setEntries((prev) => {
+      const next = {};
+      Object.keys(prev).forEach((k) => {
+        const list = (prev[k] || []).filter((j) => !(withJobs && j.company === name)).map((j) => (j.company === name ? { ...j, company: "" } : j));
+        if (list.length > 0) next[k] = list;
+      });
+      return next;
+    });
+  };
+  const resetAllData = () => {
+    applyData({ profile, tutorialDone: true, pdfLayout, taxCats, autoOvertime, lockScreen, alwaysTaxEnabled, alwaysTaxRate, askAddRelations });
+  };
   const exportData = () => {
     const blob = new Blob([JSON.stringify(getDataObj(), null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -1239,6 +1254,9 @@ function InvoiceApp({ onLogout, onBackToAdmin, userId }) {
         allCompanies={allCompanies}
         companyColors={companyColors}
         setCompanyColors={setCompanyColors}
+        entries={entries}
+        onRemoveCompany={removeCompany}
+        onResetAll={resetAllData}
         userId={userId}
         onShowTutorial={() => { setPeekDate(null); setView("calendar"); setTutorialDone(false); }}
       />
@@ -4151,8 +4169,11 @@ function RelationsView({ relations, setRelations, onBack }) {
   );
 }
 
-function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors }) {
+function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxEnabled, alwaysTaxRate, setAlwaysTaxRate, onBack, askAddRelations, setAskAddRelations, onLogout, onBackToAdmin, syncState, onExport, onImport, taxCats, setTaxCats, onShowTutorial, autoOvertime, setAutoOvertime, lockScreen, setLockScreen, userId, allCompanies = [], companyColors = {}, setCompanyColors, entries = {}, onRemoveCompany, onResetAll }) {
   const [colorOpenFor, setColorOpenFor] = useState(null);
+  const [removeTarget, setRemoveTarget] = useState(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const jobCountOf = (c) => Object.values(entries).reduce((n, arr) => n + (arr || []).filter((j) => j.company === c).length, 0);
   const [themePref, setThemePref] = useState(readThemePref());
   const changeTheme = (v) => { setThemePref(v); try { localStorage.setItem(THEME_KEY, v); } catch (e) { /* 無視 */ } applyTheme(v); };
   const [lockMsg, setLockMsg] = useState("");
@@ -4270,6 +4291,12 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
                 <span style={{ color: "var(--text)", fontSize: 14, fontWeight: 700, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c}</span>
                 <span style={{ color: "var(--text4)", fontSize: 11 }}>{colorOpenFor === c ? "閉じる" : "色を変える"}</span>
               </button>
+              <button
+                onClick={() => setRemoveTarget(c)}
+                style={{ marginTop: 6, marginLeft: 32, background: "none", border: "1px solid var(--line)", borderRadius: 8, padding: "4px 10px", color: "var(--red)", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+              >
+                この取引先を消す
+              </button>
               {colorOpenFor === c && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 10, paddingLeft: 32 }}>
                   {COMPANY_PALETTE.map((col) => (
@@ -4284,6 +4311,29 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
               )}
             </div>
           ))}
+          {removeTarget && (() => {
+            const n = jobCountOf(removeTarget);
+            const btn = { flex: 1, borderRadius: 10, padding: "11px", fontWeight: 700, fontSize: 13, cursor: "pointer" };
+            return (
+              <Modal onClose={() => setRemoveTarget(null)}>
+                <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>「{removeTarget}」を消しますか？</div>
+                <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 14, lineHeight: 1.7 }}>
+                  {n > 0 ? `この取引先の仕事が${n}件あります。どちらかを選んでください。` : "この取引先を、登録と色の一覧から消します。"}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {n > 0 && (
+                    <button onClick={() => { onRemoveCompany(removeTarget, true); setRemoveTarget(null); }} style={{ ...btn, background: "var(--red)", border: "none", color: "var(--text)" }}>
+                      仕事（{n}件）ごと消す
+                    </button>
+                  )}
+                  <button onClick={() => { onRemoveCompany(removeTarget, false); setRemoveTarget(null); }} style={{ ...btn, background: "var(--card)", border: "1px solid var(--line)", color: "var(--text)" }}>
+                    {n > 0 ? "仕事は残して、取引先の名前だけ空にする" : "消す"}
+                  </button>
+                  <button onClick={() => setRemoveTarget(null)} style={{ ...btn, background: "none", border: "1px solid var(--line)", color: "var(--text2)" }}>キャンセル</button>
+                </div>
+              </Modal>
+            );
+          })()}
         </Section>
 
         <Section label="画面の色">
@@ -4386,6 +4436,26 @@ function SettingsView({ pdfLayout, setPdfLayout, alwaysTaxEnabled, setAlwaysTaxE
             <Chip active={false} onClick={onExport}>データを書き出す</Chip>
             <Chip active={false} onClick={() => fileRef.current && fileRef.current.click()}>ファイルから復元</Chip>
           </ChipRow>
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+            <div style={{ color: "var(--text3)", fontSize: 11, marginBottom: 8, lineHeight: 1.6 }}>
+              テストで入れた予定や取引先を、まとめて消したい時に使います。請求元の情報（会社名・振込先など）と設定は残ります。
+            </div>
+            <button onClick={() => setConfirmReset(true)} style={{ background: "none", border: "1px solid var(--red)", borderRadius: 10, padding: "9px 14px", color: "var(--red)", fontSize: 12, fontWeight: 800, cursor: "pointer" }}>
+              予定と登録を全部消す
+            </button>
+          </div>
+          {confirmReset && (
+            <Modal onClose={() => setConfirmReset(false)}>
+              <div style={{ color: "var(--text)", fontSize: 15, fontWeight: 700, marginBottom: 6 }}>全部消しますか？</div>
+              <div style={{ color: "var(--text3)", fontSize: 12, marginBottom: 16, lineHeight: 1.7 }}>
+                すべての予定、取引先、現場名などの登録を消します。元に戻せません。心配な時は、先に「データを書き出す」で保管してください。
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button onClick={() => setConfirmReset(false)} style={{ flex: 1, background: "var(--card)", border: "1px solid var(--line)", borderRadius: 10, padding: "11px", color: "var(--text2)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>キャンセル</button>
+                <button onClick={() => { onResetAll(); setConfirmReset(false); }} style={{ flex: 1, background: "var(--red)", border: "none", borderRadius: 10, padding: "11px", color: "var(--text)", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>全部消す</button>
+              </div>
+            </Modal>
+          )}
           <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickFile} style={{ display: "none" }} />
           {restoreMsg && <div style={{ color: "var(--red)", fontSize: 12, marginTop: 8 }}>{restoreMsg}</div>}
           {pendingRestore && (
