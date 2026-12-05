@@ -18,7 +18,7 @@ const shortYen = (n) => {
 };
 
 const STORAGE_KEY = "invoice-app-data-v2";
-const APP_VERSION = "Ver 3.44";
+const APP_VERSION = "Ver 3.45";
 
 // ---------- 画面の色(ダーク/ライト) ----------
 const THEME_KEY = "genbacho-theme"; // "dark" | "light" | "auto"(端末に合わせる)
@@ -3296,7 +3296,10 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
   const [customCompany, setCustomCompany] = useState(companies[companies.length - 1] || "");
   const [customNinku, setCustomNinku] = useState(ninkuPresets[0] ? String(ninkuPresets[0]) : "");
   const customJob = { ...emptyJob(alwaysTaxEnabled, alwaysTaxRate), company: customCompany.trim(), ninku: Number(customNinku || 0) };
-  const effectivePreset = selectedPreset === "custom" ? (customCompany.trim() || bulkMark ? customJob : null) : selectedPreset;
+  const offJob = { ...emptyJob(false, 10), company: "", ninku: 0 }; // 休日・予定だけ(金額なし)
+  const effectivePreset = selectedPreset === "off" ? offJob : selectedPreset === "custom" ? (customCompany.trim() || bulkMark ? customJob : null) : selectedPreset;
+  // 「休日」を選んだら、上で選んだ内容の金額が入らないように「金額なし」に切り替える
+  const pickBulkMark = (v) => { setBulkMark(v); if (v === "休日") setSelectedPreset("off"); };
   const [overrideSite, setOverrideSite] = useState(""); // 空なら現場名はプリセットのまま
   const [selectedDates, setSelectedDates] = useState([]); // ["2026-08-07", ...]
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
@@ -3348,6 +3351,20 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
           <>
             <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>① 追加する内容を選ぶ</div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: selectedPreset === "custom" ? 10 : 22 }}>
+              <button
+                onClick={() => { setSelectedPreset("off"); if (!bulkMark) setBulkMark("休日"); }}
+                style={{
+                  padding: "10px 14px", borderRadius: 12,
+                  border: selectedPreset === "off" ? "1.5px solid #F5A623" : "1px solid var(--line)",
+                  background: selectedPreset === "off" ? "rgba(245,166,35,0.15)" : "var(--card)",
+                  color: selectedPreset === "off" ? "var(--accentText)" : "var(--text2)",
+                  fontSize: 12, fontWeight: 700, cursor: "pointer", textAlign: "left",
+                  display: "flex", flexDirection: "column", gap: 2,
+                }}
+              >
+                <span>休日・予定だけ</span>
+                <span style={{ fontWeight: 500, fontSize: 11, opacity: 0.8 }}>金額なし（請求なし）</span>
+              </button>
               {comboPresets.map((p) => (
                 <button
                   key={p.id}
@@ -3428,7 +3445,7 @@ function BulkAddView({ initialYear, initialMonth, entries, comboPresets, sitePre
             </div>
             <div style={{ color: "var(--text3)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>休日・予定などの文字（任意）。休むと決まっている日は「休日」を選んでください</div>
             <div style={{ marginBottom: 22 }}>
-              <StampPicker value={bulkMark} onChange={setBulkMark} />
+              <StampPicker value={bulkMark} onChange={pickBulkMark} />
             </div>
           </>
         )}
